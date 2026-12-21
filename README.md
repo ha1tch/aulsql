@@ -158,6 +158,45 @@ Runtime Options:
   --jit-threshold <n>      Executions before JIT (default: 100)
   --max-conns <n>          Max concurrent connections (default: 1000)
   --exec-timeout <dur>     Execution timeout (default: 30s)
+
+Storage Options:
+  --storage <type>         Storage backend: memory, sqlite, mysql (default: sqlite)
+  --storage-path <path>    SQLite file path (default: :memory:)
+  --storage-host <host>    MySQL host (env: AUL_STORAGE_HOST)
+  --storage-port <port>    MySQL port (env: AUL_STORAGE_PORT, default: 3306)
+  --storage-database <db>  MySQL database (env: AUL_STORAGE_DATABASE)
+  --storage-user <user>    MySQL username (env: AUL_STORAGE_USER)
+  --storage-password <pw>  MySQL password (env: AUL_STORAGE_PASSWORD)
+  --storage-dsn <dsn>      Full MySQL DSN, overrides the fields above
+```
+
+### External MySQL
+
+Use MySQL instead of SQLite with either CLI flags or environment variables:
+
+```bash
+aul --storage mysql \
+    --storage-host db.example.com --storage-port 3306 \
+    --storage-database aul --storage-user aul \
+    --storage-password "$AUL_DB_PASSWORD"
+
+# Equivalent, using the container-friendly environment variables:
+AUL_STORAGE_HOST=db.example.com AUL_STORAGE_PORT=3306 \
+AUL_STORAGE_DATABASE=aul AUL_STORAGE_USER=aul \
+AUL_STORAGE_PASSWORD=secret \
+aul --storage mysql
+```
+
+The database must already exist and the user must be able to create tables in it.
+T-SQL DDL/DML sent by procedures is translated to MySQL (IDENTITY → AUTO_INCREMENT,
+NVARCHAR → VARCHAR, GETDATE() → NOW(), BIT → TINYINT(1), etc.).
+
+For Docker, use the provided override:
+
+```bash
+AUL_MYSQL_HOST=db.example.com AUL_MYSQL_DATABASE=aul \
+AUL_MYSQL_USER=aul AUL_MYSQL_PASSWORD=secret \
+docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d
 ```
 
 ### Configuration File
@@ -187,13 +226,17 @@ runtime:
   exec_timeout: 30s
 
 storage:
-  type: postgres
+  type: mysql
   host: localhost
-  port: 5432
+  port: 3306
   database: aul_data
   username: aul
   password: ${AUL_DB_PASSWORD}
 ```
+
+> **Note:** the YAML config file loader is not implemented yet (`--config` returns
+> "config file loading not yet implemented"). Use the CLI flags or the
+> `AUL_STORAGE_*` environment variables above.
 
 ## Stored Procedures
 
@@ -331,7 +374,7 @@ E3001: procedure not found: usp_Missing
 | T-SQL Parser | ✓ Integrated (tsqlparser v0.5.2) |
 | Interpreter (tsqlruntime) | ✓ Integrated (from tgpiler v0.5.2) |
 | JIT compilation | ✓ Architecture complete, pending tgpiler integration |
-| Storage backends | ✓ SQLite (default), In-memory |
+| Storage backends | ✓ SQLite (default), In-memory, MySQL (external) |
 | Structured logging | ✓ Working |
 | Error codes | ✓ Working |
 

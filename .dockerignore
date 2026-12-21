@@ -1,0 +1,12 @@
+.git
+.gitignore
+.dockerignore
+Dockerfile
+docker-compose.yml
+aul
+iaul
+jit_cache
+*.db
+*.db-shm
+*.db-wal
+benchmark_results.txt

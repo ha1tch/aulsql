@@ -1,0 +1,38 @@
+# Override: use an external MySQL server as the storage backend.
+#
+# Usage:
+#   AUL_MYSQL_HOST=mysql.example.com \
+#   AUL_MYSQL_DATABASE=aul \
+#   AUL_MYSQL_USER=aul \
+#   AUL_MYSQL_PASSWORD=secret \
+#   docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d
+#
+# Or put the AUL_MYSQL_* values in a .env file next to docker-compose.yml.
+#
+# On Docker Desktop, host.docker.internal points at the host machine. On Linux
+# the extra_hosts entry below maps it to the host gateway as well.
+
+services:
+  aul:
+    # All storage settings come from AUL_STORAGE_* environment variables, so the
+    # password is not visible in `docker inspect`'s command line (only in the
+    # environment). --storage=mysql selects the backend.
+    command:
+      - "--http-port=8080"
+      - "--tds-port=1433"
+      - "--pg-port=5432"
+      - "--proc-dir=/app/procedures"
+      - "--storage=mysql"
+      - "--jit=false"
+      - "--log-level=info"
+      - "--log-format=json"
+    environment:
+      AUL_STORAGE_HOST: ${AUL_MYSQL_HOST:-host.docker.internal}
+      AUL_STORAGE_PORT: ${AUL_MYSQL_PORT:-3306}
+      AUL_STORAGE_DATABASE: ${AUL_MYSQL_DATABASE:-aul}
+      AUL_STORAGE_USER: ${AUL_MYSQL_USER:-aul}
+      AUL_STORAGE_PASSWORD: ${AUL_MYSQL_PASSWORD:?set AUL_MYSQL_PASSWORD}
+      # Optional: full DSN, overrides the individual fields above.
+      # AUL_STORAGE_DSN: "${AUL_MYSQL_DSN:-}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

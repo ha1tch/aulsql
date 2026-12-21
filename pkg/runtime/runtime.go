@@ -14,11 +14,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	aulerrors "github.com/ha1tch/aul/pkg/errors"
 	"github.com/ha1tch/aul/pkg/jit"
 	"github.com/ha1tch/aul/pkg/jit/abi"
-	aulerrors "github.com/ha1tch/aul/pkg/errors"
 	"github.com/ha1tch/aul/pkg/log"
 	"github.com/ha1tch/aul/pkg/procedure"
+	"github.com/ha1tch/aul/pkg/tsqlruntime"
 )
 
 // Runtime manages procedure execution.
@@ -59,9 +60,9 @@ type Config struct {
 	MaxConcurrency int
 
 	// Execution limits
-	ExecTimeout    time.Duration
-	MaxResultRows  int
-	MaxResultSets  int
+	ExecTimeout     time.Duration
+	MaxResultRows   int
+	MaxResultSets   int
 	MaxNestingLevel int
 
 	// Logging
@@ -99,7 +100,7 @@ func New(cfg Config, registry *procedure.Registry, logger *log.Logger) *Runtime 
 			KeepSource:   true,
 			Optimisation: jit.OptLevel2,
 		}, logger)
-		
+
 		logger.System().Info("JIT compilation enabled",
 			"threshold", cfg.JITThreshold,
 		)
@@ -270,7 +271,7 @@ func (a *jitStorageAdapter) Query(ctx context.Context, sql string, args ...inter
 	if err != nil {
 		return nil, err
 	}
-	
+
 	var abiResults []abi.ResultSet
 	for _, rs := range results {
 		abiRS := abi.ResultSet{
@@ -318,7 +319,7 @@ func (t *jitTxnAdapter) Query(ctx context.Context, sql string, args ...interface
 	if err != nil {
 		return nil, err
 	}
-	
+
 	var abiResults []abi.ResultSet
 	for _, rs := range results {
 		abiRS := abi.ResultSet{
@@ -370,7 +371,7 @@ func (r *Runtime) triggerJIT(proc *procedure.Procedure) {
 
 	proc.JITCompiled = true
 	proc.JITCompiledAt = time.Now()
-	
+
 	r.logger.Execution().Info("JIT compilation completed",
 		"procedure", proc.QualifiedName(),
 	)
@@ -456,10 +457,10 @@ type ExecContext struct {
 	Parameters map[string]interface{}
 
 	// Execution options
-	Timeout       time.Duration
-	NoCount       bool
-	MaxRows       int
-	NestingLevel  int
+	Timeout      time.Duration
+	NoCount      bool
+	MaxRows      int
+	NestingLevel int
 
 	// Transaction context
 	InTxn      bool
@@ -468,6 +469,10 @@ type ExecContext struct {
 	// Caller info (for nested EXEC)
 	CallerProc string
 	CallStack  []string
+
+	// Session-scoped temp tables (#temp) and table variables, shared across
+	// statements in the same connection.
+	TempTables *tsqlruntime.TempTableManager
 }
 
 // ExecResult holds the result of a procedure execution.

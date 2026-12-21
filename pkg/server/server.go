@@ -412,6 +412,20 @@ func (s *Server) initStorage() error {
 			"path", s.config.StorageConfig.Options["path"],
 		)
 
+	case "mysql":
+		s.storage, err = s.initMySQLStorage()
+		if err != nil {
+			return err
+		}
+		// Wire up registry to storage for system catalog queries
+		if mysqlStorage, ok := s.storage.(*storage.MySQLStorage); ok {
+			mysqlStorage.SetRegistry(s.registry)
+		}
+		s.logger.System().Info("MySQL storage initialised",
+			"address", s.config.StorageConfig.Host,
+			"database", s.config.StorageConfig.Database,
+		)
+
 	case "memory", "":
 		s.storage = runtime.NewMemoryStorage()
 		s.logger.System().Info("in-memory storage initialised")
@@ -457,6 +471,45 @@ func (s *Server) initSQLiteStorage() (runtime.StorageBackend, error) {
 	}
 
 	return storage.NewSQLiteStorage(sqliteCfg)
+}
+
+// initMySQLStorage creates a MySQL storage backend for an external server.
+func (s *Server) initMySQLStorage() (runtime.StorageBackend, error) {
+	cfg := s.config.StorageConfig
+
+	mysqlCfg := storage.DefaultMySQLConfig()
+	if cfg.Host != "" {
+		mysqlCfg.Host = cfg.Host
+	}
+	if cfg.Port > 0 {
+		mysqlCfg.Port = cfg.Port
+	}
+	if cfg.Database != "" {
+		mysqlCfg.Database = cfg.Database
+	}
+	if cfg.Username != "" {
+		mysqlCfg.Username = cfg.Username
+	}
+	if cfg.Password != "" {
+		mysqlCfg.Password = cfg.Password
+	}
+	if cfg.MaxOpenConns > 0 {
+		mysqlCfg.MaxOpenConns = cfg.MaxOpenConns
+	}
+	if cfg.MaxIdleConns > 0 {
+		mysqlCfg.MaxIdleConns = cfg.MaxIdleConns
+	}
+
+	if dsn, ok := cfg.Options["dsn"]; ok && dsn != "" {
+		mysqlCfg.DSN = dsn
+	}
+	if v, ok := cfg.Options["conn_max_lifetime"]; ok && v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			mysqlCfg.ConnMaxLifetime = d
+		}
+	}
+
+	return storage.NewMySQLStorage(mysqlCfg)
 }
 
 // startListener starts a protocol listener.
@@ -557,7 +610,7 @@ func (s *Server) handleConnection(conn protocol.Connection) {
 		sources := &MapTenantSources{
 			TDSProperties: conn.Properties(),
 		}
-		
+
 		var err error
 		tenant, err = s.tenantIdentifier.Identify(sources)
 		if err != nil {
@@ -569,6 +622,8 @@ func (s *Server) handleConnection(conn protocol.Connection) {
 	}
 
 	handler := NewConnectionHandlerWithTenant(conn, s.runtime, s.registry, s.logger, tenant, s.config.LogQueries)
+	handler.SetExecTimeout(s.config.ExecTimeout)
+	handler.SetStorage(s.storage)
 	handler.Serve(s.ctx)
 }
 

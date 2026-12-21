@@ -10,6 +10,7 @@ import (
 	"github.com/ha1tch/aul/pkg/procedure"
 	"github.com/ha1tch/aul/pkg/protocol"
 	"github.com/ha1tch/aul/pkg/runtime"
+	"github.com/ha1tch/aul/pkg/tsqlruntime"
 )
 
 // ConnectionHandler handles a single client connection.
@@ -26,6 +27,13 @@ type ConnectionHandler struct {
 	tenant      string // Tenant ID (empty for single-tenant mode)
 	inTxn       bool
 	txnCtx      *runtime.TransactionContext
+	execTimeout time.Duration
+
+	// Session-scoped temp tables (#temp) and table variables.
+	tempTables *tsqlruntime.TempTableManager
+
+	// Storage backend (used by metadata system procedures).
+	storage runtime.StorageBackend
 }
 
 // NewConnectionHandler creates a new connection handler.
@@ -36,7 +44,7 @@ func NewConnectionHandler(conn protocol.Connection, rt *runtime.Runtime, reg *pr
 // NewConnectionHandlerWithTenant creates a new connection handler with tenant context.
 func NewConnectionHandlerWithTenant(conn protocol.Connection, rt *runtime.Runtime, reg *procedure.Registry, logger *log.Logger, tenant string, logQueries bool) *ConnectionHandler {
 	sessionID := generateSessionID()
-	
+
 	fields := []interface{}{
 		"session_id", sessionID,
 		"remote_addr", conn.RemoteAddr().String(),
@@ -45,16 +53,18 @@ func NewConnectionHandlerWithTenant(conn protocol.Connection, rt *runtime.Runtim
 		fields = append(fields, "tenant", tenant)
 	}
 	logger.Application().Debug("connection handler created", fields...)
-	
+
 	return &ConnectionHandler{
-		conn:       conn,
-		runtime:    rt,
-		registry:   reg,
-		logger:     logger,
-		logQueries: logQueries,
-		sessionID:  sessionID,
-		currentDB:  "master", // Default database
-		tenant:     tenant,
+		conn:        conn,
+		runtime:     rt,
+		registry:    reg,
+		logger:      logger,
+		logQueries:  logQueries,
+		sessionID:   sessionID,
+		currentDB:   "master", // Default database
+		tenant:      tenant,
+		execTimeout: 30 * time.Second,
+		tempTables:  tsqlruntime.NewTempTableManager(),
 	}
 }
 
@@ -159,6 +169,12 @@ func (h *ConnectionHandler) processRequest(ctx context.Context, req protocol.Req
 
 // handleExec handles EXEC procedure_name calls.
 func (h *ConnectionHandler) handleExec(ctx context.Context, req protocol.Request) protocol.Result {
+	// SQL Server metadata procedures (sp_tables, sp_columns, ...) are answered
+	// from the system catalog rather than the procedure registry.
+	if result, ok := h.handleSystemProcedure(ctx, req); ok {
+		return result
+	}
+
 	// Look up procedure with tenant context
 	proc, err := h.registry.LookupForTenant(req.ProcedureName, h.currentDB, h.tenant)
 	if err != nil {
@@ -178,13 +194,14 @@ func (h *ConnectionHandler) handleExec(ctx context.Context, req protocol.Request
 
 	// Build execution context
 	execCtx := &runtime.ExecContext{
-		SessionID:   h.sessionID,
-		Database:    h.currentDB,
-		Tenant:      h.tenant,
-		Parameters:  req.Parameters,
-		Timeout:     30 * time.Second,
-		InTxn:       h.inTxn,
-		TxnContext:  h.txnCtx,
+		SessionID:  h.sessionID,
+		Database:   h.currentDB,
+		Tenant:     h.tenant,
+		Parameters: req.Parameters,
+		Timeout:    h.execTimeout,
+		InTxn:      h.inTxn,
+		TxnContext: h.txnCtx,
+		TempTables: h.tempTables,
 	}
 
 	// Execute
@@ -236,9 +253,10 @@ func (h *ConnectionHandler) handleQuery(ctx context.Context, req protocol.Reques
 		Database:   h.currentDB,
 		Tenant:     h.tenant,
 		Parameters: req.Parameters,
-		Timeout:    30 * time.Second,
+		Timeout:    h.execTimeout,
 		InTxn:      h.inTxn,
 		TxnContext: h.txnCtx,
+		TempTables: h.tempTables,
 	}
 
 	// Execute ad-hoc SQL
@@ -261,19 +279,21 @@ func (h *ConnectionHandler) handleQuery(ctx context.Context, req protocol.Reques
 		Type:         resultType,
 		RowsAffected: execResult.RowsAffected,
 		ResultSets:   convertResultSets(execResult.ResultSets),
+		OutputParams: req.OutputParams,
 		Message:      fmt.Sprintf("(%d rows affected)", execResult.RowsAffected),
 	}
 }
 
 // handlePrepare handles prepared statement creation.
+//
+// The TDS layer already stored the statement and allocated a handle; this just
+// returns the handle as an output parameter. sp_unprepare has nothing to do
+// beyond the protocol-layer bookkeeping.
 func (h *ConnectionHandler) handlePrepare(ctx context.Context, req protocol.Request) protocol.Result {
-	err := aulerrors.NotImplemented("prepared statements").
-		WithOp("ConnectionHandler.handlePrepare").
-		Err()
 	return protocol.Result{
-		Type:    protocol.ResultError,
-		Error:   err,
-		Message: err.Error(),
+		Type:         protocol.ResultOK,
+		OutputParams: req.OutputParams,
+		Message:      "prepared",
 	}
 }
 
@@ -443,4 +463,18 @@ func convertResultSets(rsSets []runtime.ResultSet) []protocol.ResultSet {
 		}
 	}
 	return result
+}
+
+// SetExecTimeout sets the per-request execution timeout. Zero disables the
+// timeout (the query runs until it completes or the client cancels).
+func (h *ConnectionHandler) SetExecTimeout(d time.Duration) {
+	if d >= 0 {
+		h.execTimeout = d
+	}
+}
+
+// SetStorage gives the handler access to the storage backend for metadata
+// system procedures (sp_pkeys, sp_statistics, sp_fkeys).
+func (h *ConnectionHandler) SetStorage(st runtime.StorageBackend) {
+	h.storage = st
 }

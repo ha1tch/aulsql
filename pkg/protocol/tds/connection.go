@@ -65,14 +65,14 @@ func (d DefaultAuthenticator) Authenticate(username, password, database string) 
 func (c *Connection) handshake() error {
 	// Step 1: Read PRELOGIN
 	c.logger.Application().Debug("waiting for PRELOGIN", "spid", c.spid, "tds8_strict", c.isTDS8Strict)
-	
+
 	pktType, data, err := c.tdsConn.ReadPacket()
 	if err != nil {
 		return fmt.Errorf("reading prelogin: %w", err)
 	}
-	
+
 	c.logger.Application().Debug("received packet", "spid", c.spid, "type", pktType.String(), "len", len(data))
-	
+
 	if pktType != tds.PacketPrelogin {
 		return fmt.Errorf("expected PRELOGIN packet, got %s", pktType)
 	}
@@ -99,7 +99,7 @@ func (c *Connection) handshake() error {
 	} else {
 		encryptResp = c.negotiateEncryption(prelogin.Encryption)
 	}
-	
+
 	c.logger.Application().Debug("sending PRELOGIN response", "spid", c.spid, "encrypt_resp", encryptResp)
 
 	preloginResp := &tds.PreloginResponse{
@@ -129,36 +129,36 @@ func (c *Connection) handshake() error {
 
 	// Step 4: Read LOGIN7 (or detect login-only TLS)
 	c.logger.Application().Debug("waiting for LOGIN7", "spid", c.spid)
-	
+
 	pktType, data, err = c.tdsConn.ReadPacket()
 	if err != nil {
 		return fmt.Errorf("reading login: %w", err)
 	}
-	
+
 	c.logger.Application().Debug("received packet after TLS", "spid", c.spid, "type", pktType.String(), "len", len(data))
-	
+
 	// Check for login-only encryption: client sends TLS in PRELOGIN even though we said EncryptOff
 	if pktType == tds.PacketPrelogin && len(data) > 0 && data[0] == 0x16 && c.tlsConfig != nil {
 		c.logger.Application().Debug("detected login-only TLS (ClientHello in PRELOGIN after EncryptOff)", "spid", c.spid)
-		
+
 		// Do TLS handshake with this data as the first ClientHello
 		if err := c.performTLSHandshakeWithInitialData(data); err != nil {
 			return fmt.Errorf("login-only TLS handshake: %w", err)
 		}
 		c.logger.Application().Debug("login-only TLS handshake completed", "spid", c.spid)
-		
+
 		// Mark this as login-only TLS so we revert to plaintext after login
 		c.tdsConn.SetLoginOnlyTLS(true)
-		
+
 		// Now read the actual LOGIN7 (encrypted via TLS)
 		pktType, data, err = c.tdsConn.ReadPacket()
 		if err != nil {
 			return fmt.Errorf("reading login after TLS: %w", err)
 		}
 		c.logger.Application().Debug("received packet after login-only TLS", "spid", c.spid, "type", pktType.String(), "len", len(data))
-		
-		// Per MS-TDS spec: "If login-only encryption was negotiated... then the first TDS packet 
-		// of the Login message MUST be encrypted using TLS/SSL... All other TDS packets sent or 
+
+		// Per MS-TDS spec: "If login-only encryption was negotiated... then the first TDS packet
+		// of the Login message MUST be encrypted using TLS/SSL... All other TDS packets sent or
 		// received MUST be in plaintext."
 		// So we switch to plaintext IMMEDIATELY after reading LOGIN7, BEFORE sending LOGINACK.
 		c.logger.Application().Debug("login-only TLS: switching to plaintext after receiving LOGIN7", "spid", c.spid)
@@ -167,7 +167,7 @@ func (c *Connection) handshake() error {
 		}
 		c.logger.Application().Debug("login-only TLS: now in plaintext mode", "spid", c.spid)
 	}
-	
+
 	if pktType != tds.PacketLogin7 {
 		return fmt.Errorf("expected LOGIN7 packet, got %s", pktType)
 	}
@@ -305,7 +305,7 @@ func (c *Connection) performTLSHandshake() error {
 	}
 
 	c.logger.Application().Debug("starting TDS-wrapped TLS handshake", "spid", c.spid)
-	
+
 	// Perform TDS-wrapped TLS handshake
 	if err := c.tdsConn.UpgradeToTLS(c.tlsConfig); err != nil {
 		c.logger.Application().Warn("TLS handshake failed", "spid", c.spid, "err", err)
@@ -327,7 +327,7 @@ func (c *Connection) performTLSHandshakeWithInitialData(initialData []byte) erro
 		"spid", c.spid,
 		"initial_len", len(initialData),
 	)
-	
+
 	// Perform TDS-wrapped TLS handshake with pre-read data
 	if err := c.tdsConn.UpgradeToTLSWithInitialData(c.tlsConfig, initialData); err != nil {
 		c.logger.Application().Warn("TLS handshake with initial data failed", "spid", c.spid, "err", err)
@@ -388,15 +388,15 @@ func (c *Connection) sendLoginAck() error {
 	if err := c.tdsConn.WriteTokens(tw); err != nil {
 		return err
 	}
-	
+
 	// Ensure everything is flushed
 	if err := c.tdsConn.Flush(); err != nil {
 		return err
 	}
-	
+
 	// Note: For login-only TLS, we already reverted to plaintext after reading LOGIN7
 	// (per MS-TDS spec: only LOGIN7 is encrypted, LOGINACK is sent in plaintext)
-	
+
 	return nil
 }
 
@@ -449,10 +449,10 @@ func (c *Connection) ReadRequest() (protocol.Request, error) {
 func (c *Connection) resetSession(skipTran bool) {
 	// Reset session settings to defaults
 	// In a full implementation, this would reset SET options, temp tables, etc.
-	
+
 	// Send ENVCHANGE to confirm reset if needed
 	// For now, we just reset our internal state
-	
+
 	// Note: skipTran means preserve the current transaction state
 	// Without skipTran, we would also rollback any active transaction
 }
@@ -476,6 +476,17 @@ func (c *Connection) parseSQLBatch(data []byte) (protocol.Request, error) {
 	// Remaining data is the SQL text (UTF-16LE)
 	sqlText := ucs2ToString(data[offset:])
 
+	// SQL batches may execute SQL Server metadata procedures directly, e.g.
+	// "EXEC sp_tables ...". Answer those from the system catalog instead of
+	// letting the EXEC reach the procedure registry.
+	if name, params, ok := findSystemProcCall(sqlText); ok {
+		return protocol.Request{
+			Type:          protocol.RequestCall,
+			ProcedureName: name,
+			Parameters:    params,
+		}, nil
+	}
+
 	return protocol.Request{
 		Type: protocol.RequestQuery,
 		SQL:  sqlText,
@@ -488,6 +499,11 @@ func (c *Connection) parseRPCRequest(data []byte) (protocol.Request, error) {
 	if err != nil {
 		return protocol.Request{}, fmt.Errorf("parsing RPC request: %w", err)
 	}
+
+	// Some clients (mssql-jdbc) invoke system procedures by name rather than by
+	// the built-in procedure id. Normalise the well-known ones so the handlers
+	// below apply to both forms.
+	normalizeSystemProcID(rpcReq)
 
 	// Convert parameters to map
 	params := make(map[string]interface{})
@@ -515,9 +531,9 @@ func (c *Connection) parseRPCRequest(data []byte) (protocol.Request, error) {
 				sql = s
 			}
 		}
-		// Remove @stmt and @params from the parameter map
 		// The actual parameters start at index 2
 		actualParams := make(map[string]interface{})
+		var values []interface{}
 		for i := 2; i < len(rpcReq.Parameters); i++ {
 			p := rpcReq.Parameters[i]
 			name := p.Name
@@ -527,8 +543,90 @@ func (c *Connection) parseRPCRequest(data []byte) (protocol.Request, error) {
 			if !p.IsNull {
 				actualParams[name] = p.Value
 			}
+			values = append(values, parameterValue(p))
 		}
 		params = actualParams
+
+		// Some drivers (go-mssqldb) leave ? placeholders in the statement and
+		// send the values as separate RPC parameters.
+		if strings.Contains(sql, "?") {
+			sql, _ = substitutePreparedParams(sql, values)
+		}
+
+		// Some clients wrap metadata procedures in sp_executesql, e.g.
+		// "EXEC sp_tables @table_name = N'%'". Answer them directly instead of
+		// passing the EXEC statement to the SQL parser.
+		if name, sysParams, ok := findSystemProcCall(sql); ok {
+			return protocol.Request{
+				Type:          protocol.RequestCall,
+				ProcedureName: name,
+				Parameters:    sysParams,
+			}, nil
+		}
+	} else if rpcReq.ProcID == tds.ProcIDPrepare || rpcReq.ProcID == tds.ProcIDPrepExec {
+		// JDBC clients: sp_prepare / sp_prepexec. Store the statement, return a
+		// handle, and for sp_prepexec execute it immediately.
+		stmt, paramDefs, values := extractPreparedCall(rpcReq, rpcReq.ProcID == tds.ProcIDPrepExec)
+		if stmt == "" {
+			return protocol.Request{}, fmt.Errorf("prepared statement: missing SQL text")
+		}
+
+		handle := c.acquirePreparedHandle(stmt, paramDefs, len(values))
+		out := map[string]interface{}{"handle": handle}
+
+		if rpcReq.ProcID == tds.ProcIDPrepare {
+			return protocol.Request{
+				Type:          protocol.RequestPrepare,
+				ProcedureName: "sp_prepare",
+				SQL:           stmt,
+				Parameters:    params,
+				OutputParams:  out,
+			}, nil
+		}
+
+		expanded, err := substitutePreparedParams(stmt, values)
+		if err != nil {
+			return protocol.Request{}, err
+		}
+
+		// JDBC may prepare "EXEC sp_tables @P0, @P1, ..." instead of sending a
+		// direct RPC. Answer metadata procedures from the system catalog.
+		if req, ok := systemProcRequest(expanded, values); ok {
+			return req, nil
+		}
+
+		return protocol.Request{
+			Type:         protocol.RequestQuery,
+			SQL:          expanded,
+			Parameters:   params,
+			OutputParams: out,
+		}, nil
+	} else if rpcReq.ProcID == tds.ProcIDExecute {
+		// sp_execute: look up the stored SQL and expand the parameters.
+		handle, values := extractExecuteCall(rpcReq)
+		stmt, ok := c.lookupPrepared(handle)
+		if !ok {
+			return protocol.Request{}, fmt.Errorf("sp_execute: invalid prepared statement handle %d", handle)
+		}
+		expanded, err := substitutePreparedParams(stmt, values)
+		if err != nil {
+			return protocol.Request{}, err
+		}
+		if req, ok := systemProcRequest(expanded, values); ok {
+			return req, nil
+		}
+		return protocol.Request{
+			Type:       protocol.RequestQuery,
+			SQL:        expanded,
+			Parameters: params,
+		}, nil
+	} else if rpcReq.ProcID == tds.ProcIDUnprepare {
+		handle, _ := extractExecuteCall(rpcReq)
+		c.releasePrepared(handle)
+		return protocol.Request{
+			Type:          protocol.RequestPrepare,
+			ProcedureName: "sp_unprepare",
+		}, nil
 	} else if rpcReq.ProcID > 0 {
 		// Other system RPC
 		reqType = protocol.RequestCall
@@ -569,7 +667,7 @@ func (c *Connection) SendResult(result protocol.Result) error {
 		if len(result.OutputParams) > 0 {
 			c.writeOutputParams(tw, result.OutputParams)
 		}
-		
+
 		// Send DONE with row count
 		status := tds.DoneFinal
 		if result.RowsAffected > 0 {
@@ -597,12 +695,12 @@ func (c *Connection) SendResult(result protocol.Result) error {
 				return err
 			}
 		}
-		
+
 		// Send output parameters if present
 		if len(result.OutputParams) > 0 {
 			c.writeOutputParams(tw, result.OutputParams)
 		}
-		
+
 		tw.WriteDone(tds.DoneFinal, 0, uint64(result.RowsAffected))
 
 	case protocol.ResultCancel:
@@ -622,7 +720,7 @@ func (c *Connection) writeOutputParams(tw *tds.TokenWriter, params map[string]in
 	for name, value := range params {
 		col := inferColumnFromValue(value)
 		col.Name = name
-		
+
 		// Status: 0x01 = output parameter
 		tw.WriteReturnValue(ordinal, "@"+name, 0x01, 0, col, value)
 		ordinal++
@@ -635,13 +733,13 @@ func inferColumnFromValue(val interface{}) tds.Column {
 		Nullable: true,
 		Flags:    tds.ColFlagNullable,
 	}
-	
+
 	if val == nil {
 		col.Type = tds.TypeIntN
 		col.Length = 4
 		return col
 	}
-	
+
 	switch v := val.(type) {
 	case int, int32:
 		col.Type = tds.TypeIntN
@@ -692,7 +790,7 @@ func inferColumnFromValue(val interface{}) tds.Column {
 		col.Collation = tds.DefaultCollation
 		_ = v // silence unused warning
 	}
-	
+
 	return col
 }
 
@@ -879,4 +977,24 @@ func ucs2ToString(b []byte) string {
 		runes[i] = rune(uint16(b[i*2]) | uint16(b[i*2+1])<<8)
 	}
 	return string(runes)
+}
+
+// systemProcRequest turns an EXEC of a known metadata procedure into a
+// RequestCall, mapping the procedure's parameters positionally.
+func systemProcRequest(sqlStr string, values []interface{}) (protocol.Request, bool) {
+	name, _, ok := findSystemProcCall(sqlStr)
+	if !ok {
+		return protocol.Request{}, false
+	}
+
+	params := make(map[string]interface{}, len(values))
+	for i, v := range values {
+		params[fmt.Sprintf("p%d", i+1)] = v
+	}
+
+	return protocol.Request{
+		Type:          protocol.RequestCall,
+		ProcedureName: name,
+		Parameters:    params,
+	}, true
 }

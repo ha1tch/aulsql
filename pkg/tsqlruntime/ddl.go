@@ -53,8 +53,8 @@ func (h *DDLHandler) executeCreateTempTable(stmt *ast.CreateTableStatement, tabl
 
 // executeCreateRegularTable creates a regular table via the database backend
 func (h *DDLHandler) executeCreateRegularTable(stmt *ast.CreateTableStatement) error {
-	// Generate SQLite-compatible DDL from AST
-	sql := h.generateSQLiteCreateTable(stmt)
+	// Generate DDL for the target dialect
+	sql := h.generateCreateTable(stmt)
 
 	ctx := context.Background()
 	var err error
@@ -64,6 +64,259 @@ func (h *DDLHandler) executeCreateRegularTable(stmt *ast.CreateTableStatement) e
 		_, err = h.ctx.DB.ExecContext(ctx, sql)
 	}
 	return err
+}
+
+// generateCreateTable generates CREATE TABLE DDL for the target dialect.
+func (h *DDLHandler) generateCreateTable(stmt *ast.CreateTableStatement) string {
+	if h.ctx.Dialect == DialectMySQL {
+		return h.generateMySQLCreateTable(stmt)
+	}
+	return h.generateSQLiteCreateTable(stmt)
+}
+
+// generateMySQLCreateTable generates MySQL-compatible CREATE TABLE from T-SQL AST.
+func (h *DDLHandler) generateMySQLCreateTable(stmt *ast.CreateTableStatement) string {
+	var sb strings.Builder
+	sb.WriteString("CREATE TABLE ")
+	sb.WriteString(mysqlIdentifier(stmt.Name))
+	sb.WriteString(" (\n")
+
+	var columnDefs []string
+	var tableConstraints []string
+
+	for _, col := range stmt.Columns {
+		columnDefs = append(columnDefs, "  "+h.generateMySQLColumn(col))
+	}
+
+	for _, constraint := range stmt.Constraints {
+		if constraintSQL := h.generateMySQLConstraint(constraint); constraintSQL != "" {
+			tableConstraints = append(tableConstraints, "  "+constraintSQL)
+		}
+	}
+
+	sb.WriteString(strings.Join(append(columnDefs, tableConstraints...), ",\n"))
+	sb.WriteString("\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")
+
+	return sb.String()
+}
+
+// generateMySQLColumn generates a MySQL column definition from T-SQL.
+func (h *DDLHandler) generateMySQLColumn(col *ast.ColumnDefinition) string {
+	var parts []string
+
+	parts = append(parts, "`"+col.Name.Value+"`")
+
+	dataType := "LONGTEXT"
+	if col.DataType != nil {
+		dataType = h.convertTypeToMySQL(col.DataType)
+	}
+	parts = append(parts, dataType)
+
+	if col.Identity != nil {
+		parts = append(parts, "NOT NULL", "AUTO_INCREMENT")
+	} else if col.Nullable != nil && !*col.Nullable {
+		parts = append(parts, "NOT NULL")
+	}
+
+	// Column-level constraints
+	hasPrimaryKey := false
+	for _, constraint := range col.Constraints {
+		if constraint.IsPrimaryKey {
+			parts = append(parts, "PRIMARY KEY")
+			hasPrimaryKey = true
+		}
+		if constraint.Type == ast.ConstraintUnique {
+			parts = append(parts, "UNIQUE")
+		}
+	}
+	// MySQL requires an AUTO_INCREMENT column to be a key.
+	if col.Identity != nil && !hasPrimaryKey {
+		parts = append(parts, "PRIMARY KEY")
+	}
+
+	if col.Default != nil {
+		defaultVal := col.Default.String()
+		defaultVal = getDatePattern.ReplaceAllString(defaultVal, "CURRENT_TIMESTAMP")
+		parts = append(parts, "DEFAULT", defaultVal)
+	}
+
+	return strings.Join(parts, " ")
+}
+
+// generateMySQLConstraint generates a MySQL table constraint from T-SQL.
+func (h *DDLHandler) generateMySQLConstraint(constraint *ast.TableConstraint) string {
+	if constraint == nil {
+		return ""
+	}
+
+	var sb strings.Builder
+
+	switch constraint.Type {
+	case ast.ConstraintPrimaryKey:
+		sb.WriteString("PRIMARY KEY (")
+		var cols []string
+		for _, col := range constraint.Columns {
+			cols = append(cols, "`"+col.Name.Value+"`")
+		}
+		sb.WriteString(strings.Join(cols, ", "))
+		sb.WriteString(")")
+
+	case ast.ConstraintUnique:
+		sb.WriteString("UNIQUE (")
+		var cols []string
+		for _, col := range constraint.Columns {
+			cols = append(cols, "`"+col.Name.Value+"`")
+		}
+		sb.WriteString(strings.Join(cols, ", "))
+		sb.WriteString(")")
+
+	case ast.ConstraintForeignKey:
+		sb.WriteString("FOREIGN KEY (")
+		var cols []string
+		for _, col := range constraint.Columns {
+			cols = append(cols, "`"+col.Name.Value+"`")
+		}
+		sb.WriteString(strings.Join(cols, ", "))
+		sb.WriteString(") REFERENCES ")
+		if constraint.ReferencesTable != nil {
+			sb.WriteString(mysqlIdentifier(constraint.ReferencesTable))
+			sb.WriteString(" (")
+			var refCols []string
+			for _, col := range constraint.ReferencesColumns {
+				refCols = append(refCols, "`"+col.Value+"`")
+			}
+			sb.WriteString(strings.Join(refCols, ", "))
+			sb.WriteString(")")
+
+			if constraint.OnDelete != "" {
+				sb.WriteString(" ON DELETE ")
+				sb.WriteString(strings.ToUpper(constraint.OnDelete))
+			}
+			if constraint.OnUpdate != "" {
+				sb.WriteString(" ON UPDATE ")
+				sb.WriteString(strings.ToUpper(constraint.OnUpdate))
+			}
+		}
+
+	case ast.ConstraintCheck:
+		// CHECK constraints are skipped for the same reason as in SQLite:
+		// expression translation is not implemented.
+		return ""
+
+	default:
+		return ""
+	}
+
+	return sb.String()
+}
+
+// mysqlIdentifier returns the last part of a possibly schema-qualified name,
+// quoted for MySQL.
+func mysqlIdentifier(name *ast.QualifiedIdentifier) string {
+	if name == nil || len(name.Parts) == 0 {
+		return ""
+	}
+	return "`" + name.Parts[len(name.Parts)-1].Value + "`"
+}
+
+// convertTypeToMySQL converts a T-SQL data type to MySQL.
+func (h *DDLHandler) convertTypeToMySQL(dt *ast.DataType) string {
+	if dt == nil {
+		return "LONGTEXT"
+	}
+
+	typeName := strings.ToUpper(dt.Name)
+
+	switch typeName {
+	case "INT", "INTEGER":
+		return "INT"
+	case "BIGINT", "SMALLINT", "TINYINT":
+		return typeName
+	case "BIT":
+		return "TINYINT(1)"
+
+	case "DECIMAL", "NUMERIC":
+		if dt.Precision != nil && dt.Scale != nil {
+			return fmt.Sprintf("DECIMAL(%d,%d)", *dt.Precision, *dt.Scale)
+		}
+		if dt.Precision != nil {
+			return fmt.Sprintf("DECIMAL(%d,0)", *dt.Precision)
+		}
+		return "DECIMAL(18,4)"
+	case "MONEY":
+		return "DECIMAL(19,4)"
+	case "SMALLMONEY":
+		return "DECIMAL(10,4)"
+
+	case "FLOAT":
+		return "FLOAT"
+	case "REAL", "DOUBLE":
+		return "DOUBLE"
+
+	case "NVARCHAR", "VARCHAR":
+		if dt.Max {
+			return "LONGTEXT"
+		}
+		if n, ok := typeLength(dt); ok {
+			return fmt.Sprintf("VARCHAR(%d)", n)
+		}
+		return "VARCHAR(255)"
+	case "CHAR", "NCHAR":
+		if n, ok := typeLength(dt); ok {
+			return fmt.Sprintf("CHAR(%d)", n)
+		}
+		return "CHAR(1)"
+	case "TEXT", "NTEXT":
+		return "LONGTEXT"
+
+	case "DATETIME":
+		return "DATETIME"
+	case "DATETIME2":
+		return "DATETIME(6)"
+	case "SMALLDATETIME", "DATETIMEOFFSET":
+		return "DATETIME"
+	case "DATE":
+		return "DATE"
+	case "TIME":
+		return "TIME(6)"
+
+	case "BINARY", "VARBINARY":
+		if dt.Max {
+			return "LONGBLOB"
+		}
+		if n, ok := typeLength(dt); ok {
+			return fmt.Sprintf("VARBINARY(%d)", n)
+		}
+		return "VARBINARY(255)"
+	case "IMAGE":
+		return "LONGBLOB"
+
+	case "UNIQUEIDENTIFIER":
+		return "CHAR(36)"
+	case "XML", "SQL_VARIANT":
+		return "LONGTEXT"
+
+	default:
+		return "LONGTEXT"
+	}
+}
+
+var getDatePattern = regexp.MustCompile(`(?i)\bGETDATE\s*\(\s*\)`)
+
+// typeLength returns the declared length of a data type. The T-SQL parser
+// stores a single parenthesised value (VARCHAR(100)) in Precision, while some
+// paths use Length.
+func typeLength(dt *ast.DataType) (int, bool) {
+	if dt == nil {
+		return 0, false
+	}
+	if dt.Length != nil {
+		return *dt.Length, true
+	}
+	if dt.Precision != nil && dt.Scale == nil {
+		return *dt.Precision, true
+	}
+	return 0, false
 }
 
 // generateSQLiteCreateTable generates SQLite-compatible CREATE TABLE from T-SQL AST

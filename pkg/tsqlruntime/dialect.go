@@ -39,14 +39,14 @@ func (n *SQLNormalizer) normalizeForSQLite(sql string) string {
 	// and two-part names (schema.table -> table) for user tables
 	// SQLite doesn't support this syntax
 	sql = stripQualifiedTableNames(sql)
-	
+
 	// Strip table hints like WITH(NOWAIT), WITH(NOLOCK), etc.
 	sql = stripTableHints(sql)
-	
+
 	// GETDATE() -> datetime('now')
 	sql = replaceFunction(sql, "GETDATE", "datetime('now')")
 	sql = replaceFunction(sql, "SYSDATETIME", "datetime('now')")
-	
+
 	// GETUTCDATE() -> datetime('now', 'utc')
 	sql = replaceFunction(sql, "GETUTCDATE", "datetime('now', 'utc')")
 	sql = replaceFunction(sql, "SYSUTCDATETIME", "datetime('now', 'utc')")
@@ -111,6 +111,25 @@ func (n *SQLNormalizer) normalizeForPostgres(sql string) string {
 
 // normalizeForMySQL converts T-SQL to MySQL dialect.
 func (n *SQLNormalizer) normalizeForMySQL(sql string) string {
+	// Bracket quoting: [name] -> name (MySQL uses backticks).
+	sql = stripBrackets(sql)
+
+	// Schema qualification: dbo.customers -> customers (MySQL databases are
+	// schemas, so a SQL Server schema prefix has no equivalent).
+	sql = stripSQLServerSchema(sql)
+
+	// Table hints have no MySQL equivalent.
+	sql = stripTableHints(sql)
+
+	// VARCHAR(MAX)/VARBINARY(MAX) are not valid in MySQL.
+	sql = replaceMaxTypes(sql)
+
+	// Type names that MySQL does not understand.
+	sql = replaceMySQLTypes(sql)
+
+	// IDENTITY(seed, increment) -> AUTO_INCREMENT.
+	sql = replaceIdentity(sql)
+
 	// GETDATE() -> NOW()
 	sql = replaceFunction(sql, "GETDATE", "NOW()")
 	sql = replaceFunction(sql, "SYSDATETIME", "NOW()")
@@ -136,6 +155,63 @@ func (n *SQLNormalizer) normalizeForMySQL(sql string) string {
 	sql = replaceTopWithLimit(sql)
 
 	return sql
+}
+
+// stripBrackets removes SQL Server bracket quoting.
+func stripBrackets(sql string) string {
+	re := regexp.MustCompile(`\[([^\]]+)\]`)
+	return re.ReplaceAllString(sql, "$1")
+}
+
+// stripSQLServerSchema removes SQL Server schema prefixes (dbo., guest.).
+func stripSQLServerSchema(sql string) string {
+	re := regexp.MustCompile(`(?i)\b(?:dbo|guest|sysadmin)\.`)
+	return re.ReplaceAllString(sql, "")
+}
+
+// replaceMaxTypes maps unlimited T-SQL types to MySQL LOB types.
+func replaceMaxTypes(sql string) string {
+	textMax := regexp.MustCompile(`(?i)\b(?:N?VARCHAR|N?CHAR|TEXT|NTEXT)\s*\(\s*MAX\s*\)`)
+	sql = textMax.ReplaceAllString(sql, "LONGTEXT")
+
+	binMax := regexp.MustCompile(`(?i)\b(?:VARBINARY|BINARY|IMAGE)\s*\(\s*MAX\s*\)`)
+	sql = binMax.ReplaceAllString(sql, "LONGBLOB")
+
+	return sql
+}
+
+// replaceMySQLTypes maps T-SQL-only type names to MySQL equivalents.
+func replaceMySQLTypes(sql string) string {
+	replacements := []struct {
+		pattern     string
+		replacement string
+	}{
+		{`(?i)\bDATETIME2\b`, "DATETIME(6)"},
+		{`(?i)\bDATETIMEOFFSET\b`, "DATETIME"},
+		{`(?i)\bSMALLDATETIME\b`, "DATETIME"},
+		{`(?i)\bUNIQUEIDENTIFIER\b`, "CHAR(36)"},
+		{`(?i)\bSMALLMONEY\b`, "DECIMAL(10,4)"},
+		{`(?i)\bMONEY\b`, "DECIMAL(19,4)"},
+		{`(?i)\bNTEXT\b`, "LONGTEXT"},
+		{`(?i)\bNVARCHAR\b`, "VARCHAR"},
+		{`(?i)\bNCHAR\b`, "CHAR"},
+		{`(?i)\bIMAGE\b`, "LONGBLOB"},
+		// BIT is a column type in T-SQL and TINYINT(1) in MySQL.
+		{`(?i)\bBIT\b`, "TINYINT(1)"},
+	}
+
+	for _, r := range replacements {
+		re := regexp.MustCompile(r.pattern)
+		sql = re.ReplaceAllString(sql, r.replacement)
+	}
+
+	return sql
+}
+
+// replaceIdentity converts T-SQL IDENTITY(seed, increment) to AUTO_INCREMENT.
+func replaceIdentity(sql string) string {
+	re := regexp.MustCompile(`(?i)\bIDENTITY\s*\(\s*\d+\s*,\s*\d+\s*\)`)
+	return re.ReplaceAllString(sql, "AUTO_INCREMENT")
 }
 
 // replaceFunction replaces a parameterless function call.
@@ -208,10 +284,10 @@ func replaceConvert(sql string) string {
 func replaceTopWithLimit(sql string) string {
 	// Only handle simple cases: SELECT TOP N ... -> SELECT ... LIMIT N
 	// This won't handle all cases (e.g., TOP with ORDER BY, TOP PERCENT, etc.)
-	
+
 	pattern := `(?i)\bSELECT\s+TOP\s+(\d+)\s+`
 	re := regexp.MustCompile(pattern)
-	
+
 	matches := re.FindStringSubmatch(sql)
 	if len(matches) >= 2 {
 		n := matches[1]
@@ -222,7 +298,7 @@ func replaceTopWithLimit(sql string) string {
 			sql = strings.TrimRight(sql, "; \t\n") + " LIMIT " + n
 		}
 	}
-	
+
 	return sql
 }
 

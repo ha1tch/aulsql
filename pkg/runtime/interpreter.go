@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 
 	aulerrors "github.com/ha1tch/aul/pkg/errors"
 	"github.com/ha1tch/aul/pkg/log"
@@ -117,6 +118,9 @@ func (i *interpreter) Execute(ctx context.Context, proc *procedure.Procedure, ex
 		dialect = mapDialect(i.config.DefaultDialect)
 	}
 	interp := tsqlruntime.NewInterpreter(db, dialect)
+	if execCtx.TempTables != nil {
+		interp.SetTempTables(execCtx.TempTables)
+	}
 	interp.Debug = i.logger != nil && i.config.DefaultDialect == "debug"
 
 	// Set up nested EXEC support with tenant context
@@ -238,6 +242,18 @@ func (i *interpreter) ExecuteSQL(ctx context.Context, sqlStr string, execCtx *Ex
 		return result, nil
 	}
 
+	// UNION queries are executed by the storage backend directly: the T-SQL
+	// parser only handles the first arm of a set operation.
+	if isUnionQuery(normalizedSQL) {
+		unionDialect := mapDialect(storage.Dialect())
+		if unionDialect == tsqlruntime.DialectGeneric {
+			unionDialect = mapDialect(i.config.DefaultDialect)
+		}
+		if fallback, ok := i.executeRawSQL(ctx, sqlStr, unionDialect, storage.GetDB()); ok {
+			return fallback, nil
+		}
+	}
+
 	// Check for system catalog queries - these are handled by the storage layer
 	// which intercepts sys.* queries and returns SQL Server-compatible metadata
 	if strings.Contains(normalizedSQL, "sys.") ||
@@ -283,6 +299,9 @@ func (i *interpreter) ExecuteSQL(ctx context.Context, sqlStr string, execCtx *Ex
 		dialect = mapDialect(i.config.DefaultDialect)
 	}
 	interp := tsqlruntime.NewInterpreter(db, dialect)
+	if execCtx.TempTables != nil {
+		interp.SetTempTables(execCtx.TempTables)
+	}
 
 	// Configure rewritten query logging
 	if i.config.LogQueriesRewritten && i.logger != nil {
@@ -321,6 +340,13 @@ func (i *interpreter) ExecuteSQL(ctx context.Context, sqlStr string, execCtx *Ex
 	// Execute
 	result, err := interp.Execute(ctx, sqlStr, params)
 	if err != nil {
+		// The T-SQL parser does not cover every construct clients send; some
+		// metadata queries use UNION in ways it cannot parse. For plain
+		// SELECT/WITH statements, fall back to executing the normalised SQL
+		// directly against the storage backend.
+		if fallback, ok := i.executeRawSQL(ctx, sqlStr, dialect, db); ok {
+			return fallback, nil
+		}
 		return nil, aulerrors.Wrap(err, aulerrors.ErrCodeExecSQLError,
 			"SQL execution failed").
 			WithOp("interpreter.ExecuteSQL").
@@ -445,16 +471,19 @@ func newTenantAwareResolver(registry *procedure.Registry, tenant string) tsqlrun
 //
 // Returns nil if the query is not a known handshake pattern.
 func (i *interpreter) handleClientHandshake(normalizedSQL string) *ExecResult {
-	// SERVERPROPERTY queries — the mssql extension's primary handshake.
-	// These contain T-SQL syntax our parser doesn't handle (TOP n literal,
-	// WITH (NOLOCK), OBJECT_ID(), N'...' strings).
+	// The VS Code mssql extension sends one SELECT with several SERVERPROPERTY
+	// calls plus an SXI_PRESENT probe. Only that exact shape gets the canned
+	// seven-column response; simpler SERVERPROPERTY queries are evaluated
+	// normally so their column list matches what the client asked for.
 	if strings.Contains(normalizedSQL, "serverproperty") {
-		return i.buildServerPropertyResult()
-	}
-
-	// SERVERPROPERTY queries — the mssql extension's primary handshake
-	if strings.Contains(normalizedSQL, "serverproperty") {
-		return i.buildServerPropertyResult()
+		if strings.Contains(normalizedSQL, "engineedition") &&
+			strings.Contains(normalizedSQL, "sxi_present") {
+			return i.buildServerPropertyResult()
+		}
+		if prop := serverPropertyInQuery(normalizedSQL); prop != "" {
+			return buildSingleServerPropertyResult(prop)
+		}
+		return nil
 	}
 
 	// @@SPID query
@@ -467,17 +496,119 @@ func (i *interpreter) handleClientHandshake(normalizedSQL string) *ExecResult {
 		}
 	}
 
-	// @@TRANCOUNT query
+	// Transaction capability probe (DBX, JDBC clients).
 	if strings.Contains(normalizedSQL, "@@trancount") {
+		columns := []ColumnInfo{{Name: "trancount", Type: "int", Ordinal: 0}}
+		row := []interface{}{0}
+		if strings.Contains(normalizedSQL, "xact_state") {
+			columns = []ColumnInfo{
+				{Name: "dbx_transaction_count", Type: "int", Ordinal: 0},
+				{Name: "dbx_transaction_state", Type: "int", Ordinal: 1},
+			}
+			row = []interface{}{0, 0} // no transaction: 0 = XACT_STATE()
+		}
+		return &ExecResult{ResultSets: []ResultSet{{Columns: columns, Rows: [][]interface{}{row}}}}
+	}
+
+	// Default-schema probe sent by DBX/JDBC clients:
+	//   SELECT TOP 1 u.name AS default_schema, 1 AS engine_edition
+	//   FROM sysusers u WHERE u.name = USER_NAME()
+	// sysusers is a SQL Server system view; return the current user instead of
+	// letting the query reach the storage backend, where the table does not exist.
+	if strings.Contains(normalizedSQL, "from sysusers") {
 		return &ExecResult{
 			ResultSets: []ResultSet{{
-				Columns: []ColumnInfo{{Name: "trancount", Type: "int", Ordinal: 0}},
-				Rows:    [][]interface{}{{0}},
+				Columns: []ColumnInfo{
+					{Name: "default_schema", Type: "nvarchar", Ordinal: 0},
+					{Name: "engine_edition", Type: "int", Ordinal: 1},
+				},
+				Rows: [][]interface{}{{"dbo", 1}},
 			}},
 		}
 	}
 
 	return nil
+}
+
+// serverPropertyInQuery returns the SERVERPROPERTY name used in a simple
+// single-property query, or "" if the query is not that shape.
+func serverPropertyInQuery(normalizedSQL string) string {
+	props := []string{
+		"productversion", "productlevel", "edition", "engineedition",
+		"machinename", "servername", "instancename", "collation",
+		"sqlcharsetname", "sqlsortordername", "processid", "lcid",
+		"buildclrversion", "resourcelastupdatedatetime", "isclustered",
+		"isfulltextinstalled", "isintegratedsecurityonly",
+	}
+	found := ""
+	for _, p := range props {
+		if strings.Contains(normalizedSQL, "serverproperty('"+p+"')") ||
+			strings.Contains(normalizedSQL, `serverproperty("`+p+`")`) ||
+			strings.Contains(normalizedSQL, "serverproperty(n'"+p+"')") {
+			if found != "" {
+				// More than one property: let the interpreter evaluate it.
+				return ""
+			}
+			found = p
+		}
+	}
+	return found
+}
+
+// buildSingleServerPropertyResult returns one column for a query such as
+// SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)).
+func buildSingleServerPropertyResult(prop string) *ExecResult {
+	name := prop
+	switch prop {
+	case "productversion":
+		name = "productversion"
+	case "productlevel":
+		name = "productlevel"
+	case "edition":
+		name = "edition"
+	case "engineedition":
+		name = "engineedition"
+	}
+
+	value, colType := serverPropertyValue(prop)
+	return &ExecResult{
+		ResultSets: []ResultSet{{
+			Columns: []ColumnInfo{{Name: name, Type: colType, Ordinal: 0}},
+			Rows:    [][]interface{}{{value}},
+		}},
+	}
+}
+
+// serverPropertyValue returns the canned value and column type for a property.
+func serverPropertyValue(prop string) (interface{}, string) {
+	switch prop {
+	case "productversion":
+		return "16.0.1000.6", "varchar"
+	case "productlevel":
+		return "RTM", "varchar"
+	case "edition":
+		return "aul (SQLite)", "varchar"
+	case "engineedition":
+		return 3, "int"
+	case "machinename", "servername":
+		return "aul", "varchar"
+	case "instancename":
+		return nil, "varchar"
+	case "collation":
+		return "SQL_Latin1_General_CP1_CI_AS", "varchar"
+	case "sqlcharsetname":
+		return "iso_1", "varchar"
+	case "sqlsortordername":
+		return "nocase_iso", "varchar"
+	case "processid":
+		return 1, "int"
+	case "lcid":
+		return 1033, "int"
+	case "isclustered", "isfulltextinstalled", "isintegratedsecurityonly":
+		return 0, "int"
+	default:
+		return nil, "varchar"
+	}
 }
 
 // buildServerPropertyResult returns a canned response that satisfies the
@@ -506,14 +637,113 @@ func (i *interpreter) buildServerPropertyResult() *ExecResult {
 				{Name: "SXI_PRESENT", Type: "int", Ordinal: 6},
 			},
 			Rows: [][]interface{}{{
-				3,               // EngineEdition: 3 = Enterprise (on-premises)
-				"16.0.1000.6",   // productversion: SQL Server 2022-ish
-				"RTM",           // productlevel
-				"aul (SQLite)",  // edition
-				"aul",           // MachineName
-				"aul",           // ServerName
-				0,               // SXI_PRESENT: no xml_index_type column
+				3,              // EngineEdition: 3 = Enterprise (on-premises)
+				"16.0.1000.6",  // productversion: SQL Server 2022-ish
+				"RTM",          // productlevel
+				"aul (SQLite)", // edition
+				"aul",          // MachineName
+				"aul",          // ServerName
+				0,              // SXI_PRESENT: no xml_index_type column
 			}},
 		}},
 	}
+}
+
+// executeRawSQL executes a SELECT/WITH statement directly against the storage
+// backend, bypassing the T-SQL parser. It is used as a fallback when the parser
+// rejects a construct it does not support (for example some UNION queries).
+func (i *interpreter) executeRawSQL(ctx context.Context, sqlStr string, dialect tsqlruntime.Dialect, db *sql.DB) (*ExecResult, bool) {
+	if db == nil {
+		return nil, false
+	}
+
+	trimmed := strings.ToLower(strings.TrimSpace(sqlStr))
+	if !strings.HasPrefix(trimmed, "select") && !strings.HasPrefix(trimmed, "with") {
+		return nil, false
+	}
+
+	normalized := tsqlruntime.NewSQLNormalizer(dialect).Normalize(sqlStr)
+
+	rows, err := db.QueryContext(ctx, normalized)
+	if err != nil {
+		return nil, false
+	}
+	defer rows.Close()
+
+	columns, err := rows.Columns()
+	if err != nil {
+		return nil, false
+	}
+	colTypes, _ := rows.ColumnTypes()
+
+	rs := ResultSet{Columns: make([]ColumnInfo, len(columns))}
+	for j, name := range columns {
+		rs.Columns[j] = ColumnInfo{Name: name, Type: "varchar", Ordinal: j}
+	}
+
+	for rows.Next() {
+		values := make([]interface{}, len(columns))
+		valuePtrs := make([]interface{}, len(columns))
+		for j := range values {
+			valuePtrs[j] = &values[j]
+		}
+		if err := rows.Scan(valuePtrs...); err != nil {
+			return nil, false
+		}
+		for j, v := range values {
+			values[j] = normalizeRawSQLValue(v, columnTypeName(colTypes, j))
+		}
+		rs.Rows = append(rs.Rows, values)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false
+	}
+
+	return &ExecResult{ResultSets: []ResultSet{rs}}, true
+}
+
+// normalizeRawSQLValue converts driver values to portable Go values.
+func normalizeRawSQLValue(v interface{}, typeName string) interface{} {
+	switch x := v.(type) {
+	case []byte:
+		switch typeName {
+		case "BINARY", "VARBINARY", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB":
+			return x
+		case "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT", "YEAR":
+			var n int64
+			if _, err := fmt.Sscanf(string(x), "%d", &n); err == nil {
+				return n
+			}
+			return string(x)
+		case "FLOAT", "DOUBLE", "REAL":
+			var f float64
+			if _, err := fmt.Sscanf(string(x), "%g", &f); err == nil {
+				return f
+			}
+			return string(x)
+		default:
+			return string(x)
+		}
+	case time.Time:
+		return x.Format("2006-01-02 15:04:05")
+	default:
+		return v
+	}
+}
+
+// columnTypeName returns the database type name of column i, if known.
+func columnTypeName(colTypes []*sql.ColumnType, i int) string {
+	if i >= len(colTypes) {
+		return ""
+	}
+	return strings.ToUpper(colTypes[i].DatabaseTypeName())
+}
+
+// isUnionQuery reports whether the statement contains a set operation. The
+// parser currently only executes the first arm, so these are sent directly to
+// the storage backend.
+func isUnionQuery(lowerSQL string) bool {
+	return strings.Contains(lowerSQL, " union ") ||
+		strings.Contains(lowerSQL, " union(") ||
+		strings.HasPrefix(lowerSQL, "union ")
 }

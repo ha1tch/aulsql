@@ -185,6 +185,10 @@ type Request struct {
 	ProcedureName string                 // For EXEC/CALL
 	Parameters    map[string]interface{} // Named parameters
 	Options       RequestOptions
+
+	// OutputParams carries values that the protocol layer must send back to the
+	// client as output parameters (e.g. a prepared statement handle).
+	OutputParams map[string]interface{}
 }
 
 // RequestOptions holds optional request settings.

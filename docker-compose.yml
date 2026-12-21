@@ -1,0 +1,37 @@
+services:
+  aul:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: aul:local
+    container_name: aul
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+      - "1433:1433"
+      - "5432:5432"
+    # The server has no config-file or env-var support yet (loadConfigFile is a
+    # TODO), so all configuration is passed as CLI flags. `command` replaces the
+    # image CMD entirely, hence the full list.
+    command:
+      - "--http-port=8080"
+      - "--tds-port=1433"
+      - "--pg-port=5432"
+      - "--proc-dir=/app/procedures"
+      - "--storage=sqlite"
+      - "--storage-path=/data/aul.db"
+      - "--jit=false"
+      - "--log-level=info"
+      - "--log-format=json"
+    volumes:
+      - aul-data:/data
+      - ./procedures:/app/procedures:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 3s
+      start_period: 5s
+      retries: 3
+
+volumes:
+  aul-data:

@@ -1398,6 +1398,8 @@ func NewMySQLRewriter() *MySQLRewriter {
 		"MONEY":            "DECIMAL(19,4)",
 		"SMALLMONEY":       "DECIMAL(10,4)",
 		"UNIQUEIDENTIFIER": "CHAR(36)",
+		"BIT":              "TINYINT(1)",
+		"SMALLDATETIME":    "DATETIME",
 	}
 
 	return r

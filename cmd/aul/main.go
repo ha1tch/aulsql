@@ -6,12 +6,13 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
-	"github.com/ha1tch/aul/pkg/version"
 	"github.com/ha1tch/aul/pkg/protocol"
 	"github.com/ha1tch/aul/pkg/server"
+	"github.com/ha1tch/aul/pkg/version"
 
 	// Protocol implementations (register via init())
 	_ "github.com/ha1tch/aul/pkg/protocol/http"
@@ -51,13 +52,21 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		execTimeout  = fs.Duration("exec-timeout", 30*time.Second, "Default execution timeout")
 
 		// Storage options
-		storageType = fs.String("storage", "sqlite", "Storage backend: memory, sqlite")
-		storagePath = fs.String("storage-path", ":memory:", "Storage path (for sqlite: file path or :memory:)")
+		storageType    = fs.String("storage", "sqlite", "Storage backend: memory, sqlite, mysql")
+		storagePath    = fs.String("storage-path", ":memory:", "Storage path (for sqlite: file path or :memory:)")
+		storageHost    = fs.String("storage-host", os.Getenv("AUL_STORAGE_HOST"), "MySQL host (default: localhost)")
+		storagePort    = fs.Int("storage-port", envInt("AUL_STORAGE_PORT", 0), "MySQL port (default: 3306)")
+		storageDB      = fs.String("storage-database", os.Getenv("AUL_STORAGE_DATABASE"), "MySQL database name")
+		storageUser    = fs.String("storage-user", os.Getenv("AUL_STORAGE_USER"), "MySQL username")
+		storagePass    = fs.String("storage-password", os.Getenv("AUL_STORAGE_PASSWORD"), "MySQL password (env: AUL_STORAGE_PASSWORD)")
+		storageDSN     = fs.String("storage-dsn", os.Getenv("AUL_STORAGE_DSN"), "Full go-sql-driver DSN; overrides host/port/user/password/database")
+		storageMaxOpen = fs.Int("storage-max-open-conns", envInt("AUL_STORAGE_MAX_OPEN_CONNS", 0), "Max open DB connections (0 = backend default)")
+		storageMaxIdle = fs.Int("storage-max-idle-conns", envInt("AUL_STORAGE_MAX_IDLE_CONNS", 0), "Max idle DB connections (0 = backend default)")
 
 		// Logging
-		logLevel   = fs.String("log-level", "info", "Log level (debug, info, warn, error)")
-		logFormat  = fs.String("log-format", "text", "Log format (text, json)")
-		logQueries = fs.Bool("log-queries", false, "Log all SQL queries received")
+		logLevel            = fs.String("log-level", "info", "Log level (debug, info, warn, error)")
+		logFormat           = fs.String("log-format", "text", "Log format (text, json)")
+		logQueries          = fs.Bool("log-queries", false, "Log all SQL queries received")
 		logQueriesRewritten = fs.Bool("log-queries-rewritten", false, "Log queries after rewriting (before backend execution)")
 
 		// Help and version
@@ -103,71 +112,147 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 
+	// Track which flags were explicitly set so config-file values do not
+	// override command-line options.
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+	flagWasSet := func(names ...string) bool {
+		for _, n := range names {
+			if setFlags[n] {
+				return true
+			}
+		}
+		return false
+	}
+
 	// Build configuration
 	cfg := server.DefaultConfig()
 	cfg.Version = version.Version
-	cfg.ProcedureDir = *procDir
-	cfg.WatchChanges = *watchFiles
-	cfg.DefaultDialect = *dialect
-	cfg.JITEnabled = *jitEnabled
-	cfg.JITThreshold = *jitThreshold
-	cfg.MaxConcurrency = *maxConns
-	cfg.ExecTimeout = *execTimeout
-	cfg.LogLevel = *logLevel
-	cfg.LogFormat = *logFormat
-	cfg.LogQueries = *logQueries
-	cfg.LogQueriesRewritten = *logQueriesRewritten
 
-	// Configure storage backend
-	cfg.StorageConfig.Type = *storageType
-	if cfg.StorageConfig.Options == nil {
-		cfg.StorageConfig.Options = make(map[string]string)
+	// applyFlags copies flag values into cfg. In explicit mode only flags that
+	// were actually provided on the command line are applied.
+	applyFlags := func(c *server.Config, explicit bool) {
+		want := func(names ...string) bool {
+			return !explicit || flagWasSet(names...)
+		}
+
+		if want("d", "proc-dir") {
+			c.ProcedureDir = *procDir
+		}
+		if want("w", "watch") {
+			c.WatchChanges = *watchFiles
+		}
+		if want("dialect") {
+			c.DefaultDialect = *dialect
+		}
+		if want("jit") {
+			c.JITEnabled = *jitEnabled
+		}
+		if want("jit-threshold") {
+			c.JITThreshold = *jitThreshold
+		}
+		if want("max-conns") {
+			c.MaxConcurrency = *maxConns
+		}
+		if want("exec-timeout") {
+			c.ExecTimeout = *execTimeout
+		}
+		if want("log-level") {
+			c.LogLevel = *logLevel
+		}
+		if want("log-format") {
+			c.LogFormat = *logFormat
+		}
+		if want("log-queries") {
+			c.LogQueries = *logQueries
+		}
+		if want("log-queries-rewritten") {
+			c.LogQueriesRewritten = *logQueriesRewritten
+		}
+
+		if want("storage") {
+			c.StorageConfig.Type = *storageType
+		}
+		if c.StorageConfig.Options == nil {
+			c.StorageConfig.Options = make(map[string]string)
+		}
+		if want("storage-path") {
+			c.StorageConfig.Options["path"] = *storagePath
+		}
+		if want("storage-host") {
+			c.StorageConfig.Host = *storageHost
+		}
+		if want("storage-port") {
+			c.StorageConfig.Port = *storagePort
+		}
+		if want("storage-database") {
+			c.StorageConfig.Database = *storageDB
+		}
+		if want("storage-user") {
+			c.StorageConfig.Username = *storageUser
+		}
+		if want("storage-password") {
+			c.StorageConfig.Password = *storagePass
+		}
+		if want("storage-dsn") && *storageDSN != "" {
+			c.StorageConfig.Options["dsn"] = *storageDSN
+		}
+		if want("storage-max-open-conns") && *storageMaxOpen > 0 {
+			c.StorageConfig.MaxOpenConns = *storageMaxOpen
+		}
+		if want("storage-max-idle-conns") && *storageMaxIdle > 0 {
+			c.StorageConfig.MaxIdleConns = *storageMaxIdle
+		}
+
+		addListener := func(name string, proto protocol.ProtocolType, port int, shouldAdd bool) {
+			if !shouldAdd || port <= 0 {
+				return
+			}
+			for i := range c.Listeners {
+				if c.Listeners[i].Protocol == proto {
+					c.Listeners[i].Port = port
+					return
+				}
+			}
+			c.Listeners = append(c.Listeners, protocol.ListenerConfig{
+				Name:     name,
+				Protocol: proto,
+				Port:     port,
+			})
+		}
+
+		if !explicit {
+			addListener("http", protocol.ProtocolHTTP, *httpPort, true)
+		} else if flagWasSet("http-port") {
+			addListener("http", protocol.ProtocolHTTP, *httpPort, true)
+		} else {
+			hasHTTP := false
+			for _, l := range c.Listeners {
+				if l.Protocol == protocol.ProtocolHTTP {
+					hasHTTP = true
+					break
+				}
+			}
+			if !hasHTTP {
+				addListener("http", protocol.ProtocolHTTP, 8080, true)
+			}
+		}
+		addListener("tds", protocol.ProtocolTDS, *tdsPort, !explicit || flagWasSet("tds-port"))
+		addListener("postgres", protocol.ProtocolPostgres, *postgresPort, !explicit || flagWasSet("pg-port"))
+		addListener("mysql", protocol.ProtocolMySQL, *mysqlPort, !explicit || flagWasSet("mysql-port"))
+		addListener("grpc", protocol.ProtocolGRPC, *grpcPort, !explicit || flagWasSet("grpc-port"))
 	}
-	cfg.StorageConfig.Options["path"] = *storagePath
 
-	// Load config file if specified
+	// Defaults from flags and environment.
+	applyFlags(&cfg, false)
+
+	// Config file values override defaults; explicit CLI flags override both.
 	if *configFile != "" {
 		if err := loadConfigFile(*configFile, &cfg); err != nil {
 			fmt.Fprintf(stderr, "error loading config: %v\n", err)
 			return 1
 		}
-	}
-
-	// Configure protocol listeners
-	if *tdsPort > 0 {
-		cfg.Listeners = append(cfg.Listeners, protocol.ListenerConfig{
-			Name:     "tds",
-			Protocol: protocol.ProtocolTDS,
-			Port:     *tdsPort,
-		})
-	}
-	if *postgresPort > 0 {
-		cfg.Listeners = append(cfg.Listeners, protocol.ListenerConfig{
-			Name:     "postgres",
-			Protocol: protocol.ProtocolPostgres,
-			Port:     *postgresPort,
-		})
-	}
-	if *mysqlPort > 0 {
-		cfg.Listeners = append(cfg.Listeners, protocol.ListenerConfig{
-			Name:     "mysql",
-			Protocol: protocol.ProtocolMySQL,
-			Port:     *mysqlPort,
-		})
-	}
-	if *httpPort > 0 {
-		cfg.Listeners = append(cfg.Listeners, protocol.ListenerConfig{
-			Name:     "http",
-			Protocol: protocol.ProtocolHTTP,
-			Port:     *httpPort,
-		})
-	}
-	if *grpcPort > 0 {
-		cfg.Listeners = append(cfg.Listeners, protocol.ListenerConfig{
-			Name:     "grpc",
-			Protocol: protocol.ProtocolGRPC,
-			Port:     *grpcPort,
-		})
+		applyFlags(&cfg, true)
 	}
 
 	// Create server
@@ -195,7 +280,19 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 `)
 	}
 	fmt.Fprintf(stdout, "aul server started (version %s)\n", version.Version)
-	fmt.Fprintf(stdout, "  Storage: %s (%s)\n", *storageType, *storagePath)
+	if cfg.StorageConfig.Type == "mysql" {
+		host := cfg.StorageConfig.Host
+		if host == "" {
+			host = "localhost"
+		}
+		fmt.Fprintf(stdout, "  Storage: mysql (%s/%s)\n", host, cfg.StorageConfig.Database)
+	} else {
+		path := cfg.StorageConfig.Options["path"]
+		if path == "" {
+			path = ":memory:"
+		}
+		fmt.Fprintf(stdout, "  Storage: %s (%s)\n", cfg.StorageConfig.Type, path)
+	}
 	fmt.Fprintf(stdout, "  Procedures loaded: %d\n", srv.Registry().Count())
 	fmt.Fprintf(stdout, "  JIT enabled: %v (threshold: %d)\n", cfg.JITEnabled, cfg.JITThreshold)
 	for _, l := range cfg.Listeners {
@@ -218,12 +315,6 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	fmt.Fprintln(stdout, "Server stopped")
 	return 0
-}
-
-// loadConfigFile loads configuration from a file.
-func loadConfigFile(path string, cfg *server.Config) error {
-	// TODO: Implement YAML/JSON config file loading
-	return fmt.Errorf("config file loading not yet implemented")
 }
 
 func printUsage(w io.Writer) {
@@ -252,8 +343,17 @@ Runtime Options:
   --exec-timeout <dur>     Default execution timeout (default: 30s)
 
 Storage Options:
-  --storage <type>         Storage backend: memory, sqlite (default: sqlite)
+  --storage <type>         Storage backend: memory, sqlite, mysql (default: sqlite)
   --storage-path <path>    Storage path for sqlite (default: :memory:)
+  --storage-host <host>    MySQL host (env: AUL_STORAGE_HOST, default: localhost)
+  --storage-port <port>    MySQL port (env: AUL_STORAGE_PORT, default: 3306)
+  --storage-database <db>  MySQL database (env: AUL_STORAGE_DATABASE)
+  --storage-user <user>    MySQL username (env: AUL_STORAGE_USER)
+  --storage-password <pw>  MySQL password (env: AUL_STORAGE_PASSWORD)
+  --storage-dsn <dsn>      Full MySQL DSN, overrides the fields above
+                           (env: AUL_STORAGE_DSN)
+  --storage-max-open-conns <n>  Max open DB connections (env: AUL_STORAGE_MAX_OPEN_CONNS)
+  --storage-max-idle-conns <n>  Max idle DB connections (env: AUL_STORAGE_MAX_IDLE_CONNS)
 
 Logging:
   --log-level <level>      Log level: debug, info, warn, error (default: info)
@@ -302,4 +402,18 @@ Exit Codes:
   1  Runtime error
   2  CLI usage error
 `)
+}
+
+// envInt returns the integer value of an environment variable, or def when the
+// variable is unset or invalid.
+func envInt(name string, def int) int {
+	v := os.Getenv(name)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return def
+	}
+	return n
 }

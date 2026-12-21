@@ -4,12 +4,80 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/ha1tch/aul/pkg/tsqlparser/ast"
 	"github.com/ha1tch/aul/pkg/tsqlparser/lexer"
 	"github.com/ha1tch/aul/pkg/tsqlparser/parser"
 )
+
+// scanRowValues scans the current row into runtime Values, normalising
+// driver-specific representations for the target dialect.
+func (i *Interpreter) scanRowValues(rows *sql.Rows, columns []string) ([]Value, error) {
+	colTypes, _ := rows.ColumnTypes()
+
+	values := make([]interface{}, len(columns))
+	valuePtrs := make([]interface{}, len(columns))
+	for j := range values {
+		valuePtrs[j] = &values[j]
+	}
+
+	if err := rows.Scan(valuePtrs...); err != nil {
+		return nil, err
+	}
+
+	out := make([]Value, len(columns))
+	for j, v := range values {
+		out[j] = i.toValue(v, columnTypeName(colTypes, j))
+	}
+	return out, nil
+}
+
+// columnTypeName returns the database type name of column i, if known.
+func columnTypeName(colTypes []*sql.ColumnType, i int) string {
+	if i >= len(colTypes) {
+		return ""
+	}
+	return strings.ToUpper(colTypes[i].DatabaseTypeName())
+}
+
+// toValue converts a driver value to a runtime Value.
+//
+// go-sql-driver/mysql returns most columns as []byte in the text protocol; they
+// are decoded according to the column type so results match the SQLite backend.
+func (i *Interpreter) toValue(v interface{}, typeName string) Value {
+	if i.ctx == nil || i.ctx.Dialect != DialectMySQL {
+		return ToValue(v)
+	}
+
+	switch x := v.(type) {
+	case []byte:
+		switch typeName {
+		case "BINARY", "VARBINARY", "TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB":
+			return NewBinary(x)
+		case "BIT":
+			if len(x) == 1 {
+				return NewInt(int64(x[0]))
+			}
+			return NewVarChar(string(x), -1)
+		case "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER", "BIGINT", "YEAR":
+			if n, err := strconv.ParseInt(string(x), 10, 64); err == nil {
+				return NewBigInt(n)
+			}
+			return NewVarChar(string(x), -1)
+		case "FLOAT", "DOUBLE", "REAL":
+			if f, err := strconv.ParseFloat(string(x), 64); err == nil {
+				return NewFloat(f)
+			}
+			return NewVarChar(string(x), -1)
+		default:
+			return NewVarChar(string(x), -1)
+		}
+	default:
+		return ToValue(v)
+	}
+}
 
 // Dialect represents the target SQL dialect
 type Dialect int
@@ -73,7 +141,7 @@ type Interpreter struct {
 
 	// Options
 	Debug        bool
-	LogRewritten bool                      // Log queries after rewriting
+	LogRewritten bool                                     // Log queries after rewriting
 	LogFunc      func(format string, args ...interface{}) // Logging callback
 }
 
@@ -100,6 +168,15 @@ func NewInterpreterWithContext(ctx *ExecutionContext) *Interpreter {
 	}
 	i.ddl = NewDDLHandler(ctx)
 	return i
+}
+
+// SetTempTables makes the interpreter use a shared temp-table manager so that
+// temp tables (#temp) and table variables persist across statements in the
+// same session.
+func (i *Interpreter) SetTempTables(tm *TempTableManager) {
+	if tm != nil {
+		i.ctx.TempTables = tm
+	}
 }
 
 // SetTransaction sets the transaction for execution
@@ -175,7 +252,7 @@ func (i *Interpreter) Execute(ctx context.Context, sqlStr string, params map[str
 			}
 			return nil, err
 		}
-		
+
 		// Check for RETURN
 		if i.ctx.HasReturned {
 			if i.ctx.ReturnValue != nil {
@@ -408,19 +485,9 @@ func (i *Interpreter) executeSelect(ctx context.Context, s *ast.SelectStatement,
 
 	// Scan rows
 	for rows.Next() {
-		values := make([]interface{}, len(columns))
-		valuePtrs := make([]interface{}, len(columns))
-		for j := range values {
-			valuePtrs[j] = &values[j]
-		}
-
-		if err := rows.Scan(valuePtrs...); err != nil {
+		row, err := i.scanRowValues(rows, columns)
+		if err != nil {
 			return err
-		}
-
-		row := make([]Value, len(columns))
-		for j, v := range values {
-			row[j] = ToValue(v)
 		}
 		rs.Rows = append(rs.Rows, row)
 	}
@@ -483,19 +550,9 @@ func (i *Interpreter) executeWithSelect(ctx context.Context, ws *ast.WithStateme
 
 	// Scan rows
 	for rows.Next() {
-		values := make([]interface{}, len(columns))
-		valuePtrs := make([]interface{}, len(columns))
-		for j := range values {
-			valuePtrs[j] = &values[j]
-		}
-
-		if err := rows.Scan(valuePtrs...); err != nil {
+		row, err := i.scanRowValues(rows, columns)
+		if err != nil {
 			return err
-		}
-
-		row := make([]Value, len(columns))
-		for j, v := range values {
-			row[j] = ToValue(v)
 		}
 		rs.Rows = append(rs.Rows, row)
 	}
@@ -753,7 +810,7 @@ func (i *Interpreter) executeSet(s *ast.SetStatement) error {
 	default:
 		return fmt.Errorf("unsupported variable type in SET: %T", s.Variable)
 	}
-	
+
 	i.evaluator.SetVariable(name, value)
 	return nil
 }
@@ -762,7 +819,7 @@ func (i *Interpreter) executeSet(s *ast.SetStatement) error {
 func (i *Interpreter) executeSetOption(s *ast.SetOptionStatement) error {
 	// Handle various SET options - most we just acknowledge
 	option := strings.ToUpper(s.Option)
-	
+
 	switch option {
 	case "NOCOUNT":
 		// SET NOCOUNT ON/OFF - controls whether row counts are returned
@@ -1604,17 +1661,9 @@ func (i *Interpreter) executeSelectInto(ctx context.Context, s *ast.SelectStatem
 
 	var resultRows [][]Value
 	for rows.Next() {
-		values := make([]interface{}, len(columns))
-		valuePtrs := make([]interface{}, len(columns))
-		for j := range values {
-			valuePtrs[j] = &values[j]
-		}
-		if err := rows.Scan(valuePtrs...); err != nil {
+		row, err := i.scanRowValues(rows, columns)
+		if err != nil {
 			return err
-		}
-		row := make([]Value, len(columns))
-		for j, v := range values {
-			row[j] = ToValue(v)
 		}
 		resultRows = append(resultRows, row)
 	}
@@ -1872,19 +1921,9 @@ func (i *Interpreter) executeOpenCursor(ctx context.Context, s *ast.OpenCursorSt
 
 	var resultRows [][]Value
 	for rows.Next() {
-		values := make([]interface{}, len(columns))
-		valuePtrs := make([]interface{}, len(columns))
-		for j := range values {
-			valuePtrs[j] = &values[j]
-		}
-
-		if err := rows.Scan(valuePtrs...); err != nil {
+		row, err := i.scanRowValues(rows, columns)
+		if err != nil {
 			return err
-		}
-
-		row := make([]Value, len(columns))
-		for j, v := range values {
-			row[j] = ToValue(v)
 		}
 		resultRows = append(resultRows, row)
 	}
@@ -2063,11 +2102,11 @@ func (i *Interpreter) executeSelectWithVariableAssignment(ctx context.Context, s
 	// Build a modified SELECT that extracts just the expressions (without variable assignments)
 	// Original: SELECT @a = col1, @b = col2 FROM table
 	// Modified: SELECT col1, col2 FROM table
-	
+
 	// Collect variable names and build clean columns
 	varNames := make([]string, 0, len(s.Columns))
 	cleanColumns := make([]ast.SelectColumn, 0, len(s.Columns))
-	
+
 	for _, col := range s.Columns {
 		if col.Variable != nil {
 			varNames = append(varNames, col.Variable.Name)
@@ -2081,27 +2120,27 @@ func (i *Interpreter) executeSelectWithVariableAssignment(ctx context.Context, s
 			cleanColumns = append(cleanColumns, col)
 		}
 	}
-	
+
 	// Create a copy of the statement with clean columns
 	cleanSelect := *s
 	cleanSelect.Columns = cleanColumns
-	
+
 	// Check if selecting from temp table
 	if i.isSelectFromTempTable(&cleanSelect) {
 		// Handle temp table SELECT with variable assignment
 		return i.executeSelectFromTempTableWithVars(ctx, &cleanSelect, varNames, result)
 	}
-	
+
 	// Build and execute the clean query
 	query, args, err := i.buildSelectQuery(&cleanSelect)
 	if err != nil {
 		return err
 	}
-	
+
 	if i.Debug {
 		fmt.Printf("Query (var assign): %s\nArgs: %v\n", query, args)
 	}
-	
+
 	var rows *sql.Rows
 	if i.ctx.Tx != nil {
 		rows, err = i.ctx.Tx.QueryContext(ctx, query, args...)
@@ -2114,39 +2153,34 @@ func (i *Interpreter) executeSelectWithVariableAssignment(ctx context.Context, s
 		return fmt.Errorf("query error: %w", err)
 	}
 	defer rows.Close()
-	
+
 	// Get column info
 	columns, err := rows.Columns()
 	if err != nil {
 		return err
 	}
-	
+
 	// Scan the first row only (T-SQL SELECT @var = col only uses first row)
 	if rows.Next() {
-		values := make([]interface{}, len(columns))
-		valuePtrs := make([]interface{}, len(columns))
-		for j := range values {
-			valuePtrs[j] = &values[j]
-		}
-		
-		if err := rows.Scan(valuePtrs...); err != nil {
+		row, err := i.scanRowValues(rows, columns)
+		if err != nil {
 			return err
 		}
-		
+
 		// Assign values to variables
 		for j, varName := range varNames {
-			if varName != "" && j < len(values) {
-				v := ToValue(values[j])
+			if varName != "" && j < len(row) {
+				v := row[j]
 				i.evaluator.SetVariable(varName, v)
 				i.ctx.SetVariable(varName, v)
 			}
 		}
-		
+
 		// Update row count
 		i.ctx.UpdateRowCount(1)
 	}
 	// If no rows, variables keep their previous values (or NULL if not set)
-	
+
 	return rows.Err()
 }
 
@@ -2159,18 +2193,18 @@ func (i *Interpreter) executeSelectFromTempTableWithVars(ctx context.Context, s 
 			tableName = tn.Name.String()
 		}
 	}
-	
+
 	table, ok := i.ctx.TempTables.GetTempTable(tableName)
 	if !ok {
 		return fmt.Errorf("temp table not found: %s", tableName)
 	}
-	
+
 	// Get all rows from temp table
 	rows := table.SelectAll()
-	
+
 	// Apply WHERE filter if present (simplified - just handle basic case)
 	// For full implementation, would need to evaluate WHERE expression against each row
-	
+
 	// Assign first row values to variables
 	if len(rows) > 0 {
 		row := rows[0]
@@ -2182,6 +2216,6 @@ func (i *Interpreter) executeSelectFromTempTableWithVars(ctx context.Context, s 
 		}
 		i.ctx.UpdateRowCount(1)
 	}
-	
+
 	return nil
 }

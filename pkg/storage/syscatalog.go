@@ -6,6 +6,8 @@ package storage
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,7 +24,7 @@ func objectIDForName(name string) int64 {
 	tableName := parts[len(parts)-1]
 	// Remove brackets if present
 	tableName = strings.Trim(tableName, "[]")
-	
+
 	hash := int64(0)
 	for _, c := range tableName {
 		hash = hash*31 + int64(c)
@@ -93,7 +95,9 @@ func (sc *SystemCatalog) IsSystemQuery(sql string) bool {
 }
 
 // ExecuteSystemQuery handles queries against system catalog views.
-func (sc *SystemCatalog) ExecuteSystemQuery(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) ExecuteSystemQuery(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	normalized := strings.ToLower(strings.TrimSpace(sql))
 
 	// Route to appropriate handler - order matters for overlapping names
@@ -181,7 +185,9 @@ func (sc *SystemCatalog) ExecuteSystemQuery(ctx context.Context, db interface{ Q
 }
 
 // queryTables returns sys.tables data from SQLite metadata.
-func (sc *SystemCatalog) queryTables(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryTables(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	// Query SQLite for tables
 	sqliteQuery := `
 		SELECT 
@@ -240,7 +246,9 @@ func (sc *SystemCatalog) queryTables(ctx context.Context, db interface{ Query(co
 }
 
 // queryProcedures returns sys.procedures data from the procedure registry.
-func (sc *SystemCatalog) queryProcedures(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryProcedures(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "name", Type: "NVARCHAR", Ordinal: 0},
@@ -264,14 +272,14 @@ func (sc *SystemCatalog) queryProcedures(ctx context.Context, db interface{ Quer
 		schemaID := sc.schemaNameToID(proc.Schema)
 
 		rs.Rows = append(rs.Rows, []interface{}{
-			proc.Name,                     // name
-			int64(10000 + i),              // object_id (synthetic, offset to avoid collision with tables)
-			int64(schemaID),               // schema_id
-			"P ",                          // type (stored procedure)
-			"SQL_STORED_PROCEDURE",        // type_desc
+			proc.Name,              // name
+			int64(10000 + i),       // object_id (synthetic, offset to avoid collision with tables)
+			int64(schemaID),        // schema_id
+			"P ",                   // type (stored procedure)
+			"SQL_STORED_PROCEDURE", // type_desc
 			proc.LoadedAt.Format("2006-01-02 15:04:05"), // create_date
 			proc.LoadedAt.Format("2006-01-02 15:04:05"), // modify_date
-			int64(0),                      // is_ms_shipped
+			int64(0), // is_ms_shipped
 		})
 	}
 
@@ -279,7 +287,43 @@ func (sc *SystemCatalog) queryProcedures(ctx context.Context, db interface{ Quer
 }
 
 // querySchemas returns sys.schemas data.
-func (sc *SystemCatalog) querySchemas(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) querySchemas(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
+	// JDBC getSchemas: SELECT ... 'TABLE_SCHEM', ... 'TABLE_CATALOG' FROM sys.schemas
+	if strings.Contains(strings.ToLower(sql), "table_schem") {
+		catalog := catalogFromQuery(sql)
+
+		rs := runtime.ResultSet{
+			Columns: []runtime.ColumnInfo{
+				{Name: "TABLE_SCHEM", Type: "NVARCHAR", Ordinal: 0},
+				{Name: "TABLE_CATALOG", Type: "NVARCHAR", Ordinal: 1},
+			},
+		}
+
+		// DBX/JDBC hides the standard SQL Server schemas. aul has a single
+		// logical schema per database, so expose the database name as the only
+		// usable schema when the query filters out dbo/guest/sys.
+		normalized := strings.ToLower(sql)
+		if strings.Contains(normalized, "not in") && strings.Contains(normalized, "dbo") {
+			rs.Rows = append(rs.Rows, []interface{}{catalog, catalog})
+			return []runtime.ResultSet{rs}, nil
+		}
+
+		sc.mu.RLock()
+		names := make([]string, 0, len(sc.schemas))
+		for _, name := range sc.schemas {
+			names = append(names, name)
+		}
+		sc.mu.RUnlock()
+		sort.Strings(names)
+
+		for _, name := range names {
+			rs.Rows = append(rs.Rows, []interface{}{name, catalog})
+		}
+		return []runtime.ResultSet{rs}, nil
+	}
+
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "name", Type: "NVARCHAR", Ordinal: 0},
@@ -293,9 +337,9 @@ func (sc *SystemCatalog) querySchemas(ctx context.Context, db interface{ Query(c
 
 	for id, name := range sc.schemas {
 		rs.Rows = append(rs.Rows, []interface{}{
-			name,        // name
-			int64(id),   // schema_id
-			int64(1),    // principal_id (dbo)
+			name,      // name
+			int64(id), // schema_id
+			int64(1),  // principal_id (dbo)
 		})
 	}
 
@@ -303,7 +347,9 @@ func (sc *SystemCatalog) querySchemas(ctx context.Context, db interface{ Query(c
 }
 
 // queryObjects returns sys.objects data (combined tables + procedures).
-func (sc *SystemCatalog) queryObjects(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryObjects(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	// Get tables
 	tables, err := sc.queryTables(ctx, db, sql)
 	if err != nil {
@@ -326,7 +372,9 @@ func (sc *SystemCatalog) queryObjects(ctx context.Context, db interface{ Query(c
 }
 
 // queryColumns returns sys.columns data for tables.
-func (sc *SystemCatalog) queryColumns(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryColumns(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	// Query SQLite for table info
 	// We need to iterate through tables and get pragma table_info for each
 	tablesQuery := `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`
@@ -376,12 +424,12 @@ func (sc *SystemCatalog) queryColumns(ctx context.Context, db interface{ Query(c
 				}
 
 				rs.Rows = append(rs.Rows, []interface{}{
-					objectID,                          // object_id
-					colName,                           // name
-					colID + 1,                         // column_id (1-based)
+					objectID,                              // object_id
+					colName,                               // name
+					colID + 1,                             // column_id (1-based)
 					int64(mapTypeToSystemTypeID(colType)), // system_type_id
 					int64(mapTypeToMaxLength(colType)),    // max_length
-					int64(1 - notNull),                // is_nullable (inverted)
+					int64(1 - notNull),                    // is_nullable (inverted)
 				})
 			}
 		}
@@ -391,7 +439,9 @@ func (sc *SystemCatalog) queryColumns(ctx context.Context, db interface{ Query(c
 }
 
 // queryTypes returns sys.types data.
-func (sc *SystemCatalog) queryTypes(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryTypes(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "name", Type: "NVARCHAR", Ordinal: 0},
@@ -438,11 +488,11 @@ func (sc *SystemCatalog) queryTypes(ctx context.Context, db interface{ Query(con
 
 	for _, t := range types {
 		rs.Rows = append(rs.Rows, []interface{}{
-			t.name,            // name
-			int64(t.typeID),   // system_type_id
-			int64(t.typeID),   // user_type_id
-			int64(t.maxLength),// max_length
-			int64(1),          // is_nullable
+			t.name,             // name
+			int64(t.typeID),    // system_type_id
+			int64(t.typeID),    // user_type_id
+			int64(t.maxLength), // max_length
+			int64(1),           // is_nullable
 		})
 	}
 
@@ -450,18 +500,9 @@ func (sc *SystemCatalog) queryTypes(ctx context.Context, db interface{ Query(con
 }
 
 // queryDatabases returns sys.databases data.
-func (sc *SystemCatalog) queryDatabases(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
-	rs := runtime.ResultSet{
-		Columns: []runtime.ColumnInfo{
-			{Name: "name", Type: "NVARCHAR", Ordinal: 0},
-			{Name: "database_id", Type: "INT", Ordinal: 1},
-			{Name: "create_date", Type: "NVARCHAR", Ordinal: 2},
-			{Name: "compatibility_level", Type: "INT", Ordinal: 3},
-			{Name: "state", Type: "INT", Ordinal: 4},
-			{Name: "state_desc", Type: "NVARCHAR", Ordinal: 5},
-		},
-	}
-
+func (sc *SystemCatalog) queryDatabases(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	// Return standard databases
 	databases := []struct {
 		name string
@@ -473,14 +514,38 @@ func (sc *SystemCatalog) queryDatabases(ctx context.Context, db interface{ Query
 		{"msdb", 4},
 	}
 
+	// JDBC getCatalogs: SELECT name AS TABLE_CAT FROM sys.databases
+	if strings.Contains(strings.ToLower(sql), "table_cat") {
+		rs := runtime.ResultSet{
+			Columns: []runtime.ColumnInfo{
+				{Name: "TABLE_CAT", Type: "NVARCHAR", Ordinal: 0},
+			},
+		}
+		for _, d := range databases {
+			rs.Rows = append(rs.Rows, []interface{}{d.name})
+		}
+		return []runtime.ResultSet{rs}, nil
+	}
+
+	rs := runtime.ResultSet{
+		Columns: []runtime.ColumnInfo{
+			{Name: "name", Type: "NVARCHAR", Ordinal: 0},
+			{Name: "database_id", Type: "INT", Ordinal: 1},
+			{Name: "create_date", Type: "NVARCHAR", Ordinal: 2},
+			{Name: "compatibility_level", Type: "INT", Ordinal: 3},
+			{Name: "state", Type: "INT", Ordinal: 4},
+			{Name: "state_desc", Type: "NVARCHAR", Ordinal: 5},
+		},
+	}
+
 	for _, d := range databases {
 		rs.Rows = append(rs.Rows, []interface{}{
-			d.name,        // name
-			int64(d.id),   // database_id
-			"2025-01-01",  // create_date
-			int64(160),    // compatibility_level (SQL Server 2022)
-			int64(0),      // state (ONLINE)
-			"ONLINE",      // state_desc
+			d.name,       // name
+			int64(d.id),  // database_id
+			"2025-01-01", // create_date
+			int64(160),   // compatibility_level (SQL Server 2022)
+			int64(0),     // state (ONLINE)
+			"ONLINE",     // state_desc
 		})
 	}
 
@@ -544,7 +609,9 @@ func mapTypeToMaxLength(sqliteType string) int {
 }
 
 // queryIndexes returns sys.indexes data.
-func (sc *SystemCatalog) queryIndexes(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryIndexes(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	// Get list of tables from SQLite
 	tablesQuery := `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`
 	tablesResult, err := db.Query(ctx, tablesQuery)
@@ -573,14 +640,14 @@ func (sc *SystemCatalog) queryIndexes(ctx context.Context, db interface{ Query(c
 
 			// Every table has a heap (index_id=0, type=0)
 			rs.Rows = append(rs.Rows, []interface{}{
-				objectID,   // object_id
-				nil,        // name (heaps have no name)
-				int64(0),   // index_id (0 = heap)
-				int64(0),   // type (0 = heap)
-				"HEAP",     // type_desc
-				int64(0),   // is_unique
-				int64(0),   // is_primary_key
-				int64(0),   // is_unique_constraint
+				objectID, // object_id
+				nil,      // name (heaps have no name)
+				int64(0), // index_id (0 = heap)
+				int64(0), // type (0 = heap)
+				"HEAP",   // type_desc
+				int64(0), // is_unique
+				int64(0), // is_primary_key
+				int64(0), // is_unique_constraint
 			})
 
 			// Query SQLite for actual indexes on this table
@@ -602,14 +669,14 @@ func (sc *SystemCatalog) queryIndexes(ctx context.Context, db interface{ Query(c
 					}
 
 					rs.Rows = append(rs.Rows, []interface{}{
-						objectID,   // object_id
-						indexName,  // name
-						indexID,    // index_id
-						int64(2),   // type (2 = nonclustered)
+						objectID,       // object_id
+						indexName,      // name
+						indexID,        // index_id
+						int64(2),       // type (2 = nonclustered)
 						"NONCLUSTERED", // type_desc
-						isUnique,   // is_unique
-						int64(0),   // is_primary_key
-						int64(0),   // is_unique_constraint
+						isUnique,       // is_unique
+						int64(0),       // is_primary_key
+						int64(0),       // is_unique_constraint
 					})
 					indexID++
 				}
@@ -621,7 +688,9 @@ func (sc *SystemCatalog) queryIndexes(ctx context.Context, db interface{ Query(c
 }
 
 // queryIndexColumns returns sys.index_columns data.
-func (sc *SystemCatalog) queryIndexColumns(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryIndexColumns(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "object_id", Type: "INT", Ordinal: 0},
@@ -637,7 +706,9 @@ func (sc *SystemCatalog) queryIndexColumns(ctx context.Context, db interface{ Qu
 }
 
 // queryKeyConstraints returns sys.key_constraints data.
-func (sc *SystemCatalog) queryKeyConstraints(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryKeyConstraints(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "name", Type: "NVARCHAR", Ordinal: 0},
@@ -655,7 +726,9 @@ func (sc *SystemCatalog) queryKeyConstraints(ctx context.Context, db interface{ 
 }
 
 // queryForeignKeys returns sys.foreign_keys data.
-func (sc *SystemCatalog) queryForeignKeys(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryForeignKeys(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "name", Type: "NVARCHAR", Ordinal: 0},
@@ -677,7 +750,9 @@ func (sc *SystemCatalog) queryForeignKeys(ctx context.Context, db interface{ Que
 }
 
 // queryForeignKeyColumns returns sys.foreign_key_columns data.
-func (sc *SystemCatalog) queryForeignKeyColumns(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryForeignKeyColumns(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "constraint_object_id", Type: "INT", Ordinal: 0},
@@ -692,7 +767,9 @@ func (sc *SystemCatalog) queryForeignKeyColumns(ctx context.Context, db interfac
 }
 
 // queryCheckConstraints returns sys.check_constraints data.
-func (sc *SystemCatalog) queryCheckConstraints(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryCheckConstraints(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "name", Type: "NVARCHAR", Ordinal: 0},
@@ -711,7 +788,9 @@ func (sc *SystemCatalog) queryCheckConstraints(ctx context.Context, db interface
 }
 
 // queryDefaultConstraints returns sys.default_constraints data.
-func (sc *SystemCatalog) queryDefaultConstraints(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryDefaultConstraints(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "name", Type: "NVARCHAR", Ordinal: 0},
@@ -728,7 +807,9 @@ func (sc *SystemCatalog) queryDefaultConstraints(ctx context.Context, db interfa
 }
 
 // queryComputedColumns returns sys.computed_columns data.
-func (sc *SystemCatalog) queryComputedColumns(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryComputedColumns(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "object_id", Type: "INT", Ordinal: 0},
@@ -742,7 +823,9 @@ func (sc *SystemCatalog) queryComputedColumns(ctx context.Context, db interface{
 }
 
 // queryIdentityColumns returns sys.identity_columns data.
-func (sc *SystemCatalog) queryIdentityColumns(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryIdentityColumns(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "object_id", Type: "INT", Ordinal: 0},
@@ -757,7 +840,9 @@ func (sc *SystemCatalog) queryIdentityColumns(ctx context.Context, db interface{
 }
 
 // queryExtendedProperties returns sys.extended_properties data.
-func (sc *SystemCatalog) queryExtendedProperties(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryExtendedProperties(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "class", Type: "TINYINT", Ordinal: 0},
@@ -772,7 +857,9 @@ func (sc *SystemCatalog) queryExtendedProperties(ctx context.Context, db interfa
 }
 
 // querySqlModules returns sys.sql_modules data.
-func (sc *SystemCatalog) querySqlModules(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) querySqlModules(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "object_id", Type: "INT", Ordinal: 0},
@@ -801,7 +888,9 @@ func (sc *SystemCatalog) querySqlModules(ctx context.Context, db interface{ Quer
 }
 
 // queryParameters returns sys.parameters data.
-func (sc *SystemCatalog) queryParameters(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryParameters(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "object_id", Type: "INT", Ordinal: 0},
@@ -822,14 +911,14 @@ func (sc *SystemCatalog) queryParameters(ctx context.Context, db interface{ Quer
 			objectID := int64(10000 + i)
 			for j, param := range proc.Parameters {
 				rs.Rows = append(rs.Rows, []interface{}{
-					objectID,                                 // object_id
-					"@" + param.Name,                         // name
-					int64(j + 1),                             // parameter_id
+					objectID,         // object_id
+					"@" + param.Name, // name
+					int64(j + 1),     // parameter_id
 					int64(mapTypeToSystemTypeID(param.SQLType)), // system_type_id
-					int64(mapTypeToMaxLength(param.SQLType)), // max_length
-					int64(0),                                 // is_output (TODO: detect OUTPUT params)
-					int64(0),                                 // has_default_value
-					nil,                                      // default_value
+					int64(mapTypeToMaxLength(param.SQLType)),    // max_length
+					int64(0),                                    // is_output (TODO: detect OUTPUT params)
+					int64(0),                                    // has_default_value
+					nil,                                         // default_value
 				})
 			}
 		}
@@ -839,7 +928,9 @@ func (sc *SystemCatalog) queryParameters(ctx context.Context, db interface{ Quer
 }
 
 // queryTriggers returns sys.triggers data.
-func (sc *SystemCatalog) queryTriggers(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryTriggers(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "name", Type: "NVARCHAR", Ordinal: 0},
@@ -856,7 +947,9 @@ func (sc *SystemCatalog) queryTriggers(ctx context.Context, db interface{ Query(
 }
 
 // queryViews returns sys.views data.
-func (sc *SystemCatalog) queryViews(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryViews(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "name", Type: "NVARCHAR", Ordinal: 0},
@@ -871,7 +964,9 @@ func (sc *SystemCatalog) queryViews(ctx context.Context, db interface{ Query(con
 }
 
 // queryPartitions returns sys.partitions data.
-func (sc *SystemCatalog) queryPartitions(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryPartitions(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	// Get table info to generate partition data
 	tablesQuery := `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`
 	tablesResult, err := db.Query(ctx, tablesQuery)
@@ -909,7 +1004,9 @@ func (sc *SystemCatalog) queryPartitions(ctx context.Context, db interface{ Quer
 }
 
 // queryAllocationUnits returns sys.allocation_units data.
-func (sc *SystemCatalog) queryAllocationUnits(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryAllocationUnits(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "allocation_unit_id", Type: "BIGINT", Ordinal: 0},
@@ -926,7 +1023,9 @@ func (sc *SystemCatalog) queryAllocationUnits(ctx context.Context, db interface{
 }
 
 // queryAllObjects returns sys.all_objects data (similar to sys.objects but includes system objects).
-func (sc *SystemCatalog) queryAllObjects(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryAllObjects(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	// Query SQLite for tables
 	sqliteQuery := `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`
 	results, err := db.Query(ctx, sqliteQuery)
@@ -978,18 +1077,18 @@ func (sc *SystemCatalog) queryAllObjects(ctx context.Context, db interface{ Quer
 		for i, proc := range procs {
 			schemaID := sc.schemaNameToID(proc.Schema)
 			rs.Rows = append(rs.Rows, []interface{}{
-				proc.Name,                     // name
-				int64(10000 + i),              // object_id (synthetic, offset to avoid collision with tables)
-				int64(1),                      // principal_id
-				int64(schemaID),               // schema_id
-				int64(0),                      // parent_object_id
-				"P ",                          // type (stored procedure)
-				"SQL_STORED_PROCEDURE",        // type_desc
+				proc.Name,              // name
+				int64(10000 + i),       // object_id (synthetic, offset to avoid collision with tables)
+				int64(1),               // principal_id
+				int64(schemaID),        // schema_id
+				int64(0),               // parent_object_id
+				"P ",                   // type (stored procedure)
+				"SQL_STORED_PROCEDURE", // type_desc
 				proc.LoadedAt.Format("2006-01-02 15:04:05"), // create_date
 				proc.LoadedAt.Format("2006-01-02 15:04:05"), // modify_date
-				int64(0),                      // is_ms_shipped
-				int64(0),                      // is_published
-				int64(0),                      // is_schema_published
+				int64(0), // is_ms_shipped
+				int64(0), // is_published
+				int64(0), // is_schema_published
 			})
 		}
 	}
@@ -998,7 +1097,9 @@ func (sc *SystemCatalog) queryAllObjects(ctx context.Context, db interface{ Quer
 }
 
 // queryAllColumns returns sys.all_columns data (similar to sys.columns but includes system objects).
-func (sc *SystemCatalog) queryAllColumns(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryAllColumns(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	tablesQuery := `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`
 	tablesResult, err := db.Query(ctx, tablesQuery)
 	if err != nil {
@@ -1064,31 +1165,31 @@ func (sc *SystemCatalog) queryAllColumns(ctx context.Context, db interface{ Quer
 				typeID := mapTypeToSystemTypeID(colType)
 
 				rs.Rows = append(rs.Rows, []interface{}{
-					objectID,                       // object_id
-					colName,                        // name
-					colID + 1,                      // column_id (1-based)
-					int64(typeID),                  // system_type_id
-					int64(typeID),                  // user_type_id
+					objectID,                           // object_id
+					colName,                            // name
+					colID + 1,                          // column_id (1-based)
+					int64(typeID),                      // system_type_id
+					int64(typeID),                      // user_type_id
 					int64(mapTypeToMaxLength(colType)), // max_length
-					int64(0),                       // precision
-					int64(0),                       // scale
-					"SQL_Latin1_General_CP1_CI_AS", // collation_name
-					int64(1 - notNull),             // is_nullable
-					int64(1),                       // is_ansi_padded
-					int64(0),                       // is_rowguidcol
-					int64(0),                       // is_identity
-					int64(0),                       // is_computed
-					int64(0),                       // is_filestream
-					int64(0),                       // is_replicated
-					int64(0),                       // is_non_sql_subscribed
-					int64(0),                       // is_merge_published
-					int64(0),                       // is_dts_replicated
-					int64(0),                       // is_xml_document
-					int64(0),                       // xml_collection_id
-					int64(0),                       // default_object_id
-					int64(0),                       // rule_object_id
-					int64(0),                       // is_sparse
-					int64(0),                       // is_column_set
+					int64(0),                           // precision
+					int64(0),                           // scale
+					"SQL_Latin1_General_CP1_CI_AS",     // collation_name
+					int64(1 - notNull),                 // is_nullable
+					int64(1),                           // is_ansi_padded
+					int64(0),                           // is_rowguidcol
+					int64(0),                           // is_identity
+					int64(0),                           // is_computed
+					int64(0),                           // is_filestream
+					int64(0),                           // is_replicated
+					int64(0),                           // is_non_sql_subscribed
+					int64(0),                           // is_merge_published
+					int64(0),                           // is_dts_replicated
+					int64(0),                           // is_xml_document
+					int64(0),                           // xml_collection_id
+					int64(0),                           // default_object_id
+					int64(0),                           // rule_object_id
+					int64(0),                           // is_sparse
+					int64(0),                           // is_column_set
 				})
 			}
 		}
@@ -1098,7 +1199,9 @@ func (sc *SystemCatalog) queryAllColumns(ctx context.Context, db interface{ Quer
 }
 
 // queryMasterFiles returns sys.master_files data.
-func (sc *SystemCatalog) queryMasterFiles(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryMasterFiles(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "database_id", Type: "INT", Ordinal: 0},
@@ -1131,35 +1234,35 @@ func (sc *SystemCatalog) queryMasterFiles(ctx context.Context, db interface{ Que
 	for _, d := range databases {
 		// Data file
 		rs.Rows = append(rs.Rows, []interface{}{
-			int64(d.id),                             // database_id
-			int64(1),                                // file_id
-			nil,                                     // file_guid
-			int64(0),                                // type (ROWS)
-			"ROWS",                                  // type_desc
-			int64(1),                                // data_space_id
-			d.name,                                  // name
+			int64(d.id), // database_id
+			int64(1),    // file_id
+			nil,         // file_guid
+			int64(0),    // type (ROWS)
+			"ROWS",      // type_desc
+			int64(1),    // data_space_id
+			d.name,      // name
 			fmt.Sprintf("/var/opt/mssql/data/%s.mdf", d.name), // physical_name
-			int64(0),                                // state (ONLINE)
-			"ONLINE",                                // state_desc
-			int64(1024),                             // size (8KB pages)
-			int64(-1),                               // max_size (unlimited)
-			int64(1024),                             // growth
+			int64(0),    // state (ONLINE)
+			"ONLINE",    // state_desc
+			int64(1024), // size (8KB pages)
+			int64(-1),   // max_size (unlimited)
+			int64(1024), // growth
 		})
 		// Log file
 		rs.Rows = append(rs.Rows, []interface{}{
-			int64(d.id),                             // database_id
-			int64(2),                                // file_id
-			nil,                                     // file_guid
-			int64(1),                                // type (LOG)
-			"LOG",                                   // type_desc
-			int64(0),                                // data_space_id
-			d.name + "_log",                         // name
+			int64(d.id),     // database_id
+			int64(2),        // file_id
+			nil,             // file_guid
+			int64(1),        // type (LOG)
+			"LOG",           // type_desc
+			int64(0),        // data_space_id
+			d.name + "_log", // name
 			fmt.Sprintf("/var/opt/mssql/data/%s_log.ldf", d.name), // physical_name
-			int64(0),                                // state (ONLINE)
-			"ONLINE",                                // state_desc
-			int64(256),                              // size
-			int64(-1),                               // max_size
-			int64(256),                              // growth
+			int64(0),   // state (ONLINE)
+			"ONLINE",   // state_desc
+			int64(256), // size
+			int64(-1),  // max_size
+			int64(256), // growth
 		})
 	}
 
@@ -1167,7 +1270,9 @@ func (sc *SystemCatalog) queryMasterFiles(ctx context.Context, db interface{ Que
 }
 
 // queryTriggerEvents returns sys.trigger_events data.
-func (sc *SystemCatalog) queryTriggerEvents(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryTriggerEvents(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "object_id", Type: "INT", Ordinal: 0},
@@ -1183,7 +1288,9 @@ func (sc *SystemCatalog) queryTriggerEvents(ctx context.Context, db interface{ Q
 }
 
 // queryInformationSchemaColumns returns INFORMATION_SCHEMA.COLUMNS data.
-func (sc *SystemCatalog) queryInformationSchemaColumns(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryInformationSchemaColumns(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	tablesQuery := `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`
 	tablesResult, err := db.Query(ctx, tablesQuery)
 	if err != nil {
@@ -1258,29 +1365,29 @@ func (sc *SystemCatalog) queryInformationSchemaColumns(ctx context.Context, db i
 				dataType, maxLen, precision, scale := parseColumnType(colType)
 
 				rs.Rows = append(rs.Rows, []interface{}{
-					"master",                          // TABLE_CATALOG
-					"dbo",                             // TABLE_SCHEMA
-					tableName,                         // TABLE_NAME
-					colName,                           // COLUMN_NAME
-					colID + 1,                         // ORDINAL_POSITION (1-based)
-					defaultVal,                        // COLUMN_DEFAULT
-					isNullable,                        // IS_NULLABLE
-					dataType,                          // DATA_TYPE
-					maxLen,                            // CHARACTER_MAXIMUM_LENGTH
-					maxLen,                            // CHARACTER_OCTET_LENGTH
-					precision,                         // NUMERIC_PRECISION
-					int64(10),                         // NUMERIC_PRECISION_RADIX
-					scale,                             // NUMERIC_SCALE
-					nil,                               // DATETIME_PRECISION
-					nil,                               // CHARACTER_SET_CATALOG
-					nil,                               // CHARACTER_SET_SCHEMA
-					"iso_1",                           // CHARACTER_SET_NAME
-					nil,                               // COLLATION_CATALOG
-					nil,                               // COLLATION_SCHEMA
-					"SQL_Latin1_General_CP1_CI_AS",    // COLLATION_NAME
-					nil,                               // DOMAIN_CATALOG
-					nil,                               // DOMAIN_SCHEMA
-					nil,                               // DOMAIN_NAME
+					"master",                       // TABLE_CATALOG
+					"dbo",                          // TABLE_SCHEMA
+					tableName,                      // TABLE_NAME
+					colName,                        // COLUMN_NAME
+					colID + 1,                      // ORDINAL_POSITION (1-based)
+					defaultVal,                     // COLUMN_DEFAULT
+					isNullable,                     // IS_NULLABLE
+					dataType,                       // DATA_TYPE
+					maxLen,                         // CHARACTER_MAXIMUM_LENGTH
+					maxLen,                         // CHARACTER_OCTET_LENGTH
+					precision,                      // NUMERIC_PRECISION
+					int64(10),                      // NUMERIC_PRECISION_RADIX
+					scale,                          // NUMERIC_SCALE
+					nil,                            // DATETIME_PRECISION
+					nil,                            // CHARACTER_SET_CATALOG
+					nil,                            // CHARACTER_SET_SCHEMA
+					"iso_1",                        // CHARACTER_SET_NAME
+					nil,                            // COLLATION_CATALOG
+					nil,                            // COLLATION_SCHEMA
+					"SQL_Latin1_General_CP1_CI_AS", // COLLATION_NAME
+					nil,                            // DOMAIN_CATALOG
+					nil,                            // DOMAIN_SCHEMA
+					nil,                            // DOMAIN_NAME
 				})
 			}
 		}
@@ -1292,13 +1399,13 @@ func (sc *SystemCatalog) queryInformationSchemaColumns(ctx context.Context, db i
 // parseColumnType extracts data type, max length, precision and scale from a column type string
 func parseColumnType(colType string) (dataType string, maxLen interface{}, precision interface{}, scale interface{}) {
 	colType = strings.ToUpper(strings.TrimSpace(colType))
-	
+
 	// Handle types with parameters like VARCHAR(100), DECIMAL(10,2)
 	if idx := strings.Index(colType, "("); idx > 0 {
 		dataType = colType[:idx]
 		params := strings.TrimSuffix(colType[idx+1:], ")")
 		parts := strings.Split(params, ",")
-		
+
 		if len(parts) >= 1 {
 			if n, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64); err == nil {
 				if isStringType(dataType) {
@@ -1346,7 +1453,7 @@ func parseColumnType(colType string) (dataType string, maxLen interface{}, preci
 			dataType = strings.ToLower(dataType)
 		}
 	}
-	
+
 	return strings.ToLower(dataType), maxLen, precision, scale
 }
 
@@ -1356,7 +1463,9 @@ func isStringType(t string) bool {
 }
 
 // queryInformationSchemaTables returns INFORMATION_SCHEMA.TABLES data.
-func (sc *SystemCatalog) queryInformationSchemaTables(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryInformationSchemaTables(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	tablesQuery := `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`
 	tablesResult, err := db.Query(ctx, tablesQuery)
 	if err != nil {
@@ -1376,10 +1485,10 @@ func (sc *SystemCatalog) queryInformationSchemaTables(ctx context.Context, db in
 		for _, row := range tablesResult[0].Rows {
 			tableName := row[0].(string)
 			rs.Rows = append(rs.Rows, []interface{}{
-				"master",      // TABLE_CATALOG
-				"dbo",         // TABLE_SCHEMA
-				tableName,     // TABLE_NAME
-				"BASE TABLE",  // TABLE_TYPE
+				"master",     // TABLE_CATALOG
+				"dbo",        // TABLE_SCHEMA
+				tableName,    // TABLE_NAME
+				"BASE TABLE", // TABLE_TYPE
 			})
 		}
 	}
@@ -1388,7 +1497,9 @@ func (sc *SystemCatalog) queryInformationSchemaTables(ctx context.Context, db in
 }
 
 // queryInformationSchemaRoutines returns INFORMATION_SCHEMA.ROUTINES data.
-func (sc *SystemCatalog) queryInformationSchemaRoutines(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryInformationSchemaRoutines(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "SPECIFIC_CATALOG", Type: "NVARCHAR", Ordinal: 0},
@@ -1407,15 +1518,15 @@ func (sc *SystemCatalog) queryInformationSchemaRoutines(ctx context.Context, db 
 		procs := sc.registry.List()
 		for _, proc := range procs {
 			rs.Rows = append(rs.Rows, []interface{}{
-				"master",           // SPECIFIC_CATALOG
-				proc.Schema,        // SPECIFIC_SCHEMA
-				proc.Name,          // SPECIFIC_NAME
-				"master",           // ROUTINE_CATALOG
-				proc.Schema,        // ROUTINE_SCHEMA
-				proc.Name,          // ROUTINE_NAME
-				"PROCEDURE",        // ROUTINE_TYPE
-				nil,                // DATA_TYPE
-				proc.Source,        // ROUTINE_DEFINITION
+				"master",    // SPECIFIC_CATALOG
+				proc.Schema, // SPECIFIC_SCHEMA
+				proc.Name,   // SPECIFIC_NAME
+				"master",    // ROUTINE_CATALOG
+				proc.Schema, // ROUTINE_SCHEMA
+				proc.Name,   // ROUTINE_NAME
+				"PROCEDURE", // ROUTINE_TYPE
+				nil,         // DATA_TYPE
+				proc.Source, // ROUTINE_DEFINITION
 			})
 		}
 	}
@@ -1424,7 +1535,9 @@ func (sc *SystemCatalog) queryInformationSchemaRoutines(ctx context.Context, db 
 }
 
 // queryInformationSchemaParameters returns INFORMATION_SCHEMA.PARAMETERS data.
-func (sc *SystemCatalog) queryInformationSchemaParameters(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryInformationSchemaParameters(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "SPECIFIC_CATALOG", Type: "NVARCHAR", Ordinal: 0},
@@ -1447,18 +1560,18 @@ func (sc *SystemCatalog) queryInformationSchemaParameters(ctx context.Context, d
 		for _, proc := range procs {
 			for i, param := range proc.Parameters {
 				rs.Rows = append(rs.Rows, []interface{}{
-					"master",                  // SPECIFIC_CATALOG
-					proc.Schema,               // SPECIFIC_SCHEMA
-					proc.Name,                 // SPECIFIC_NAME
-					int64(i + 1),              // ORDINAL_POSITION
-					"IN",                      // PARAMETER_MODE
-					"NO",                      // IS_RESULT
-					"NO",                      // AS_LOCATOR
-					"@" + param.Name,          // PARAMETER_NAME
-					param.SQLType,             // DATA_TYPE
-					nil,                       // CHARACTER_MAXIMUM_LENGTH
-					nil,                       // NUMERIC_PRECISION
-					nil,                       // NUMERIC_SCALE
+					"master",         // SPECIFIC_CATALOG
+					proc.Schema,      // SPECIFIC_SCHEMA
+					proc.Name,        // SPECIFIC_NAME
+					int64(i + 1),     // ORDINAL_POSITION
+					"IN",             // PARAMETER_MODE
+					"NO",             // IS_RESULT
+					"NO",             // AS_LOCATOR
+					"@" + param.Name, // PARAMETER_NAME
+					param.SQLType,    // DATA_TYPE
+					nil,              // CHARACTER_MAXIMUM_LENGTH
+					nil,              // NUMERIC_PRECISION
+					nil,              // NUMERIC_SCALE
 				})
 			}
 		}
@@ -1468,7 +1581,9 @@ func (sc *SystemCatalog) queryInformationSchemaParameters(ctx context.Context, d
 }
 
 // queryInformationSchemaKeyColumnUsage returns INFORMATION_SCHEMA.KEY_COLUMN_USAGE data.
-func (sc *SystemCatalog) queryInformationSchemaKeyColumnUsage(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryInformationSchemaKeyColumnUsage(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "CONSTRAINT_CATALOG", Type: "NVARCHAR", Ordinal: 0},
@@ -1486,7 +1601,9 @@ func (sc *SystemCatalog) queryInformationSchemaKeyColumnUsage(ctx context.Contex
 }
 
 // queryInformationSchemaTableConstraints returns INFORMATION_SCHEMA.TABLE_CONSTRAINTS data.
-func (sc *SystemCatalog) queryInformationSchemaTableConstraints(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryInformationSchemaTableConstraints(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "CONSTRAINT_CATALOG", Type: "NVARCHAR", Ordinal: 0},
@@ -1505,7 +1622,9 @@ func (sc *SystemCatalog) queryInformationSchemaTableConstraints(ctx context.Cont
 }
 
 // queryInformationSchemaEmpty returns an empty result set for unimplemented INFORMATION_SCHEMA views.
-func (sc *SystemCatalog) queryInformationSchemaEmpty(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryInformationSchemaEmpty(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	// Return an empty result set with no columns
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{},
@@ -1514,7 +1633,9 @@ func (sc *SystemCatalog) queryInformationSchemaEmpty(ctx context.Context, db int
 }
 
 // queryServerPrincipals returns sys.server_principals data.
-func (sc *SystemCatalog) queryServerPrincipals(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryServerPrincipals(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "name", Type: "NVARCHAR", Ordinal: 0},
@@ -1536,7 +1657,9 @@ func (sc *SystemCatalog) queryServerPrincipals(ctx context.Context, db interface
 }
 
 // queryDmExecSessions returns sys.dm_exec_sessions data.
-func (sc *SystemCatalog) queryDmExecSessions(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryDmExecSessions(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "session_id", Type: "SMALLINT", Ordinal: 0},
@@ -1555,7 +1678,9 @@ func (sc *SystemCatalog) queryDmExecSessions(ctx context.Context, db interface{ 
 }
 
 // queryDmExecConnections returns sys.dm_exec_connections data.
-func (sc *SystemCatalog) queryDmExecConnections(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryDmExecConnections(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "session_id", Type: "INT", Ordinal: 0},
@@ -1572,7 +1697,9 @@ func (sc *SystemCatalog) queryDmExecConnections(ctx context.Context, db interfac
 }
 
 // queryTableTypes returns sys.table_types data.
-func (sc *SystemCatalog) queryTableTypes(ctx context.Context, db interface{ Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error) }, sql string) ([]runtime.ResultSet, error) {
+func (sc *SystemCatalog) queryTableTypes(ctx context.Context, db interface {
+	Query(context.Context, string, ...interface{}) ([]runtime.ResultSet, error)
+}, sql string) ([]runtime.ResultSet, error) {
 	rs := runtime.ResultSet{
 		Columns: []runtime.ColumnInfo{
 			{Name: "name", Type: "NVARCHAR", Ordinal: 0},
@@ -1583,4 +1710,21 @@ func (sc *SystemCatalog) queryTableTypes(ctx context.Context, db interface{ Quer
 	}
 	// Return empty - no user-defined table types
 	return []runtime.ResultSet{rs}, nil
+}
+
+var (
+	bracketCatalogPattern = regexp.MustCompile(`(?i)\[([^\]]+)\]\.sys\.`)
+	literalCatalogPattern = regexp.MustCompile(`(?i)'([^']+)'\s+'?TABLE_CATALOG'?`)
+)
+
+// catalogFromQuery extracts the catalog (database) name from a JDBC metadata
+// query, falling back to master.
+func catalogFromQuery(sql string) string {
+	if m := bracketCatalogPattern.FindStringSubmatch(sql); len(m) == 2 {
+		return m[1]
+	}
+	if m := literalCatalogPattern.FindStringSubmatch(sql); len(m) == 2 {
+		return m[1]
+	}
+	return "master"
 }
